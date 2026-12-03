@@ -39,14 +39,25 @@ class FlutterBleCentralManager(context: Context) {
   /** Bluetooth manager reference */
   var mBluetoothManager: BluetoothManager? = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
 
-  /** Bluetooth LE scanner instance (obtained from Bluetooth adapter) */
-  var mBluetoothLeScanner: BluetoothLeScanner? = mBluetoothManager?.adapter?.bluetoothLeScanner
+  /**
+   * The adapter's LE scanner, looked up on every use.
+   *
+   * The adapter hands out null while Bluetooth is off, so a scanner kept from a
+   * moment it was off would stay null after it came back on.
+   */
+  val mBluetoothLeScanner: BluetoothLeScanner?
+    get() = mBluetoothManager?.adapter?.bluetoothLeScanner
 
-  /** Callback invoked after permission request result */
-  var permissionResultCallback: ((CentralBluetoothState) -> Unit)? = null
+  /**
+   * Callers waiting on the permission dialog that is open.
+   *
+   * Android shows one request at a time and cancels a second one, so every caller
+   * that arrives while it is open waits on the same answer.
+   */
+  private val permissionResultCallbacks = mutableListOf<(CentralBluetoothState) -> Unit>()
 
-  /** Callback invoked after enable bluetooth request */
-  var bluetoothEnabledCallback: ((Boolean) -> Unit)? = null
+  /** Callers waiting on the enable Bluetooth dialog that is open, as above. */
+  private val bluetoothEnabledCallbacks = mutableListOf<(Boolean) -> Unit>()
 
   /**
    * Start scanning for nearby Bluetooth LE devices.
@@ -54,16 +65,17 @@ class FlutterBleCentralManager(context: Context) {
    * @param scanSettings The scan configuration
    * @param scanCallback Callback that receives scan results
    *
-   * @throws NullPointerException if [mBluetoothLeScanner] is null
+   * @throws BluetoothOffException if Bluetooth is off
    */
   fun startScan(
     filters: List<ScanFilter>?,
     scanSettings: ScanSettings,
     scanCallback: ScanCallback
   ) {
+    val scanner = mBluetoothLeScanner ?: throw BluetoothOffException()
     // Null rather than an empty list: an empty list of filters matches nothing,
     // where null means everything, which is what no filter should mean.
-    mBluetoothLeScanner!!.startScan(filters?.takeIf { it.isNotEmpty() }, scanSettings, scanCallback)
+    scanner.startScan(filters?.takeIf { it.isNotEmpty() }, scanSettings, scanCallback)
   }
 
   /**
@@ -72,7 +84,11 @@ class FlutterBleCentralManager(context: Context) {
    * @param scanCallback The callback previously used for scanning
    */
   fun stopScan(scanCallback: ScanCallback) {
-    mBluetoothLeScanner?.stopScan(scanCallback)
+    try {
+      mBluetoothLeScanner?.stopScan(scanCallback)
+    } catch (e: IllegalStateException) {
+      // Thrown while the adapter is turning off, which ends every scan anyway.
+    }
   }
 
   /**
@@ -150,7 +166,8 @@ class FlutterBleCentralManager(context: Context) {
    */
   fun enableBluetooth(activity: Activity, callback: ((Boolean) -> Unit)?) {
     if (callback != null) {
-      bluetoothEnabledCallback = callback
+      bluetoothEnabledCallbacks.add(callback)
+      if (bluetoothEnabledCallbacks.size > 1) return
       ActivityCompat.startActivityForResult(
         activity,
         Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
@@ -239,7 +256,8 @@ class FlutterBleCentralManager(context: Context) {
     }
 
     // Request permission
-    permissionResultCallback = callback
+    permissionResultCallbacks.add(callback)
+    if (permissionResultCallbacks.size > 1) return null
     setPermissionRequested(activity, true)
     ActivityCompat.requestPermissions(
       activity,
@@ -248,6 +266,20 @@ class FlutterBleCentralManager(context: Context) {
     )
 
     return null
+  }
+
+  /** Answer every caller waiting on the permission dialog. */
+  fun completePermissionRequest(state: CentralBluetoothState) {
+    val callbacks = permissionResultCallbacks.toList()
+    permissionResultCallbacks.clear()
+    callbacks.forEach { it(state) }
+  }
+
+  /** Answer every caller waiting on the enable Bluetooth dialog. */
+  fun completeEnableRequest(enabled: Boolean) {
+    val callbacks = bluetoothEnabledCallbacks.toList()
+    bluetoothEnabledCallbacks.clear()
+    callbacks.forEach { it(enabled) }
   }
 
   /**
@@ -399,3 +431,6 @@ class FlutterBleCentralManager(context: Context) {
     return prefs.getBoolean("permission_requested", false)
   }
 }
+
+/** Thrown when a scan is started while the adapter has no LE scanner, because Bluetooth is off. */
+class BluetoothOffException : IllegalStateException("Bluetooth is off")
