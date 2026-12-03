@@ -97,6 +97,11 @@ class FlutterBleCentral {
   /// background: without it Core Bluetooth reports nothing there, whatever the
   /// `bluetooth-central` background mode says. On Windows the match is made in
   /// the plugin rather than by the radio.
+  ///
+  /// On Android a running scan is stopped before the new one starts, and a
+  /// start Android would ignore, the sixth within 30 seconds, throws a
+  /// [PlatformException] with code `scanThrottled` whose details are the
+  /// milliseconds to wait.
   Future<CentralBluetoothState> start({
     ScanSettings? scanSettings,
     List<String>? serviceUuids,
