@@ -12,6 +12,8 @@ environment:
 # Generating json:  dart run build_runner build
 
 dependencies:
+  bluez: ">=0.8.3 <0.10.0"
+  dbus: ">=0.7.12 <0.9.0"
   flutter:
     sdk: flutter
   json_annotation: ^4.9.0
@@ -35,5 +37,7 @@ flutter:
       macos:
         pluginClass: FlutterBleCentralPlugin
         sharedDarwinSource: true
+      linux:
+        dartPluginClass: FlutterBleCentralLinux
       windows:
         pluginClass: FlutterBleCentralPluginCApi
