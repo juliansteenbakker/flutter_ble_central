@@ -5,10 +5,10 @@
 /// constants, which is what crosses the channel.
 enum ConnectionPriority {
   /// The shortest interval the peripheral will accept. Costs the most power.
-  high(0),
+  high(1),
 
   /// The default, between [high] and [lowPower].
-  balanced(1),
+  balanced(0),
 
   /// The longest interval. Costs the least power, and is the slowest.
   lowPower(2);
