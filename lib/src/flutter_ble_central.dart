@@ -459,7 +459,8 @@ class FlutterBleCentral {
   /// Returns the negotiated MTU size
   ///
   /// On Apple and Windows [mtu] is ignored: the radio negotiates the size
-  /// itself, and the one it settled on is what comes back.
+  /// itself, and the one it settled on is what comes back. Windows waits up to
+  /// a second for that negotiation after connecting.
   Future<int> requestMtu({
     required String address,
     required int mtu,
@@ -514,8 +515,10 @@ class FlutterBleCentral {
     await _methodChannel.invokeMethod('removeBond', {'address': address});
   }
 
-  /// Whether this device is paired with a peripheral. Android only; Apple and
-  /// Windows throw a [PlatformException] with code `unsupported`.
+  /// Whether this device is paired with a peripheral.
+  ///
+  /// Android and Windows; Windows never reports [BondState.bonding]. Apple
+  /// throws a [PlatformException] with code `unsupported`.
   Future<BondState> getBondState(String address) async {
     final response = await _methodChannel.invokeMethod<int>(
       'getBondState',
@@ -529,8 +532,11 @@ class FlutterBleCentral {
   /// Asks for a connection interval suited to [priority].
   ///
   /// A shorter interval means lower latency and higher throughput at the cost
-  /// of power. The peripheral has the final say. Android only; Apple and
-  /// Windows throw a [PlatformException] with code `unsupported`.
+  /// of power. The peripheral has the final say.
+  ///
+  /// Android, and Windows 11 or later, where the request lasts until the next
+  /// one or until the connection closes. Apple and Windows 10 throw a
+  /// [PlatformException] with code `unsupported`.
   Future<void> requestConnectionPriority({
     required String address,
     required ConnectionPriority priority,

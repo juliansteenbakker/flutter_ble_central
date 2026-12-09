@@ -9,10 +9,12 @@
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
 #include <winrt/Windows.Devices.Enumeration.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 
 #include <flutter/standard_method_codec.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -122,10 +124,13 @@ class GattConnectionManager {
                                          MethodResult result);
   winrt::fire_and_forget CreateBond(uint64_t address, MethodResult result);
   winrt::fire_and_forget RemoveBond(uint64_t address, MethodResult result);
+  winrt::fire_and_forget GetBondState(uint64_t address, MethodResult result);
+  winrt::fire_and_forget RequestMtu(uint64_t address, MethodResult result);
+  void RequestConnectionPriority(uint64_t address, int priority,
+                                 MethodResult result);
 
   // Answered from what is already known, so these stay synchronous.
   ConnectionState GetConnectionState(uint64_t address) const;
-  int GetMtu(uint64_t address) const;
 
   // Drops every connection. Called while the plugin is being torn down, so it
   // revokes before it releases.
@@ -154,6 +159,14 @@ class GattConnectionManager {
     // Bumped by every connect and disconnect, so an operation still in flight
     // cannot report against the connection that replaced it.
     uint32_t token = 0;
+
+#if defined(NTDDI_WIN10_CO)
+    // Windows applies preferred connection parameters only while the request
+    // that asked for them stays open.
+    winrt::Windows::Devices::Bluetooth::
+        BluetoothLEPreferredConnectionParametersRequest connection_parameters{
+            nullptr};
+#endif
   };
 
   // The connection for this address, or nullptr when there is none. UI thread.

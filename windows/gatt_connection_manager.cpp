@@ -206,6 +206,11 @@ void GattConnectionManager::Close(const std::string& key) {
         found->second.ValueChanged(token);
       }
     }
+#if defined(NTDDI_WIN10_CO)
+    if (connection.connection_parameters) {
+      connection.connection_parameters.Close();
+    }
+#endif
     if (connection.device && connection.connection_status_token) {
       connection.device.ConnectionStatusChanged(connection.connection_status_token);
     }
@@ -244,16 +249,6 @@ ConnectionState GattConnectionManager::GetConnectionState(
                : connection->state;
   } catch (...) {
     return ConnectionState::Disconnected;
-  }
-}
-
-int GattConnectionManager::GetMtu(uint64_t address) const {
-  const auto* connection = Find(std::to_string(address));
-  if (!connection || !connection->session) return 0;
-  try {
-    return static_cast<int>(connection->session.MaxPduSize());
-  } catch (...) {
-    return 0;
   }
 }
 
@@ -890,6 +885,105 @@ winrt::fire_and_forget GattConnectionManager::RemoveBond(uint64_t address,
   } catch (...) {
     result->Error("BOND_ERROR", "Failed to remove the bond");
   }
+}
+
+winrt::fire_and_forget GattConnectionManager::GetBondState(
+    uint64_t address, MethodResult result) {
+  auto lifetime = alive_;
+
+  try {
+    auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
+    co_await ui_thread_;
+    if (!lifetime->load()) co_return;
+
+    // A peripheral Windows has never seen cannot be paired with it.
+    auto paired = device && device.DeviceInformation().Pairing().IsPaired();
+    result->Success(flutter::EncodableValue(
+        static_cast<int>(paired ? BondState::Bonded : BondState::None)));
+  } catch (const winrt::hresult_error& error) {
+    result->Error("BOND_ERROR", winrt::to_string(error.message()));
+  } catch (...) {
+    result->Error("BOND_ERROR", "Failed to read the bond state");
+  }
+}
+
+winrt::fire_and_forget GattConnectionManager::RequestMtu(uint64_t address,
+                                                         MethodResult result) {
+  auto lifetime = alive_;
+  auto key = std::to_string(address);
+
+  try {
+    const auto* connection = Find(key);
+    if (!connection || !connection->session) {
+      result->Error("MTU_ERROR", "Device not connected");
+      co_return;
+    }
+    auto session = connection->session;
+
+    // Windows negotiates the MTU on its own shortly after the link comes up.
+    // Until then the session reports the default of 23, so wait briefly
+    // rather than report a size that is about to change.
+    for (int i = 0; i < 10 && session.MaxPduSize() <= 23; i++) {
+      co_await winrt::resume_after(std::chrono::milliseconds(100));
+      co_await ui_thread_;
+      if (!lifetime->load()) co_return;
+      if (!Find(key)) {
+        result->Error("MTU_ERROR", "Device not connected");
+        co_return;
+      }
+    }
+    result->Success(flutter::EncodableValue(static_cast<int>(session.MaxPduSize())));
+  } catch (const winrt::hresult_error& error) {
+    result->Error("MTU_ERROR", winrt::to_string(error.message()));
+  } catch (...) {
+    result->Error("MTU_ERROR", "Failed to read the MTU");
+  }
+}
+
+void GattConnectionManager::RequestConnectionPriority(uint64_t address,
+                                                      int priority,
+                                                      MethodResult result) {
+  auto* connection = Find(std::to_string(address));
+  if (!connection || !connection->device) {
+    result->Error("CONNECTION_PRIORITY_ERROR", "Device not connected");
+    return;
+  }
+
+#if defined(NTDDI_WIN10_CO)
+  // Preferred connection parameters arrived with Windows 11.
+  if (winrt::Windows::Foundation::Metadata::ApiInformation::IsMethodPresent(
+          L"Windows.Devices.Bluetooth.BluetoothLEDevice",
+          L"RequestPreferredConnectionParameters")) {
+    try {
+      // Android's CONNECTION_PRIORITY_HIGH, BALANCED and LOW_POWER.
+      auto parameters =
+          priority == 0   ? BluetoothLEPreferredConnectionParameters::ThroughputOptimized()
+          : priority == 2 ? BluetoothLEPreferredConnectionParameters::PowerOptimized()
+                          : BluetoothLEPreferredConnectionParameters::Balanced();
+      if (connection->connection_parameters) {
+        connection->connection_parameters.Close();
+        connection->connection_parameters = nullptr;
+      }
+      auto request =
+          connection->device.RequestPreferredConnectionParameters(parameters);
+      if (request.Status() !=
+          BluetoothLEPreferredConnectionParametersRequestStatus::Success) {
+        request.Close();
+        result->Error("CONNECTION_PRIORITY_ERROR",
+                      "Windows refused the connection parameters");
+        return;
+      }
+      connection->connection_parameters = request;
+      result->Success();
+    } catch (const winrt::hresult_error& error) {
+      result->Error("CONNECTION_PRIORITY_ERROR", winrt::to_string(error.message()));
+    }
+    return;
+  }
+#endif
+
+  result->Error("unsupported",
+                "requestConnectionPriority needs Windows 11 or later");
 }
 
 }  // namespace flutter_ble_central
