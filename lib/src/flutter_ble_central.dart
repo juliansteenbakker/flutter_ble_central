@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_ble_central/src/core/ble_central_platform.dart';
 import 'package:flutter_ble_central/src/core/host.dart';
+import 'package:flutter_ble_central/src/models/bluetooth_device.dart';
 import 'package:flutter_ble_central/src/models/enums/bond_state.dart';
 import 'package:flutter_ble_central/src/models/enums/central_bluetooth_state.dart';
 import 'package:flutter_ble_central/src/models/enums/central_state.dart';
@@ -274,6 +275,43 @@ class FlutterBleCentral {
           ),
         );
     return _characteristicValue!;
+  }
+
+  /// Shows the browser's device picker and returns the device the user
+  /// picked, or null when the picker was closed. Web only, where pages cannot
+  /// scan; other platforms throw a [PlatformException] with code
+  /// `unsupported`. It needs a user gesture, such as a button press.
+  ///
+  /// The picker lists devices advertising one of [services], or whose name
+  /// starts with [namePrefix], or every device with [acceptAllDevices]. Only
+  /// [services] and [optionalServices] can be used once connected. The
+  /// returned address is an id the browser keeps for this site.
+  Future<BluetoothDevice?> requestDevice({
+    List<String> services = const [],
+    List<String> optionalServices = const [],
+    String? namePrefix,
+    bool acceptAllDevices = false,
+  }) async {
+    if (!kIsWeb) {
+      throw PlatformException(
+        code: 'unsupported',
+        message: 'requestDevice is only needed on the web; scan instead',
+      );
+    }
+    final picked = await _platform.invokeMethod<Map<Object?, Object?>>(
+      'requestDevice',
+      {
+        'services': services,
+        'optionalServices': optionalServices,
+        'namePrefix': namePrefix,
+        'acceptAllDevices': acceptAllDevices,
+      },
+    );
+    if (picked == null) return null;
+    return BluetoothDevice(
+      address: picked['address']! as String,
+      name: picked['name'] as String?,
+    );
   }
 
   // Connection Management

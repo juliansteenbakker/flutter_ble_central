@@ -17,6 +17,7 @@ as `ScanResult`s. For the other direction, see
 | macOS | 10.15 | Scan settings are ignored by CoreBluetooth | yes, with the [differences below](#connecting) |
 | Windows | Windows 10 | Scan settings are ignored | yes, with the [differences below](#connecting) |
 | Linux | BlueZ 5.50 | Scan settings are ignored | yes, with the [differences below](#connecting) |
+| Web | Chrome and Edge | No; the user picks devices with `requestDevice` | yes, with the [differences below](#connecting) |
 
 ## Installation
 
@@ -97,6 +98,11 @@ scanning for as long as the app runs.
 ### Windows
 
 No manifest changes are needed.
+
+### Web
+
+Web Bluetooth needs a secure context (HTTPS or `localhost`) and a browser that has it,
+which today means Chromium-based ones; Firefox and Safari do not.
 
 ### Linux
 
@@ -333,6 +339,22 @@ Linux talks to BlueZ over D-Bus, which also limits what an app can choose:
 - `requestConnectionPriority`, `readPhy`, `setPreferredPhy`, the reliable write trio
   and the settings shortcuts throw `unsupported`.
 
+The web goes through Web Bluetooth, where the browser decides what a page may do:
+
+- Pages cannot scan, so `start` throws `unsupported`. Call `requestDevice` from a
+  user gesture instead; the browser shows its picker, and the device the user picks
+  has an id the browser keeps for this site as its address.
+- Only the services passed to `requestDevice`, as `services` or `optionalServices`,
+  show up in `discoverServices`.
+- `requestMtu` reports 23, since Web Bluetooth does not expose the MTU.
+- Pairing, `readRssi`, `requestConnectionPriority`, PHY, reliable write and the
+  settings shortcuts throw `unsupported`.
+
+```dart
+final device = await ble.requestDevice(services: [serviceUuid]);
+if (device != null) await ble.connect(address: device.address);
+```
+
 ### Pairing, PHY and reliable write
 
 ```dart
@@ -413,6 +435,7 @@ currently held.
 | Member | Returns | Description |
 | --- | --- | --- |
 | `start({scanSettings})` | `CentralBluetoothState` | Starts scanning |
+| `requestDevice({services, optionalServices, namePrefix, acceptAllDevices})` | `BluetoothDevice?` | Shows the browser's device picker (web only) |
 | `stop()` | `CentralBluetoothState` | Stops scanning |
 | `isSupported` | `bool` | Whether BLE is available on this device |
 | `isBluetoothOn` | `bool` | Whether the adapter is powered on |

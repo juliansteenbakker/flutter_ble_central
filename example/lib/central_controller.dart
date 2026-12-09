@@ -224,6 +224,11 @@ final class CentralController extends ChangeNotifier implements RadioAccess {
 
   /// Starts scanning with [scanSettings].
   Future<void> startScan() async {
+    // Pages cannot scan; the browser's picker stands in for it.
+    if (kIsWeb) {
+      await _pickDevice();
+      return;
+    }
     final state = await _ble.start(scanSettings: _scanSettings);
     if (!state.access.isUsable) {
       _say('Cannot scan: ${state.access.label}', isError: true);
@@ -234,6 +239,23 @@ final class CentralController extends ChangeNotifier implements RadioAccess {
     _isScanning = true;
     telemetry.report(grade: SignalGrade.fair, caption: 'scanning', level: 0.2);
     notifyListeners();
+  }
+
+  Future<void> _pickDevice() async {
+    try {
+      final device = await _ble.requestDevice(
+        acceptAllDevices: true,
+        optionalServices: [peripheralServiceUuid],
+      );
+      if (device == null) return;
+      _devices[device.address] = ScanResult(
+        device: device,
+        scanRecord: ScanRecord(deviceName: device.name),
+      );
+      notifyListeners();
+    } on PlatformException catch (e) {
+      _say('Cannot pick a device: ${e.message}', isError: true);
+    }
   }
 
   /// Stops scanning. Safe to call when no scan is running.

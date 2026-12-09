@@ -222,6 +222,11 @@ jobs:
       - name: Run Tests
         run: flutter test
 
+      # The web implementation's tests use JS interop, so they need a browser.
+      - name: Run Web Tests
+        if: matrix.os == 'ubuntu-latest'
+        run: flutter test --platform chrome test/web
+
   # The jobs below build the example app on every platform the plugin supports.
   # `flutter analyze` never compiles the Kotlin, Swift, or C++ sources, so these
   # are the only jobs that catch a broken native change.
@@ -368,3 +373,27 @@ jobs:
       - name: Build Example App
         working-directory: example
         run: flutter build linux --debug
+
+  build_web:
+    name: Web Build
+    needs: formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set Up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Example Dependencies
+        working-directory: example
+        run: flutter pub get
+
+      - name: Build Example App
+        working-directory: example
+        run: flutter build web
