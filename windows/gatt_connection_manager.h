@@ -145,6 +145,10 @@ class GattConnectionManager {
     winrt::event_token connection_status_token{};
     winrt::event_token max_pdu_size_token{};
 
+    // Whether the MTU Windows negotiates on its own has landed, or has been
+    // waited for once; until then requestMtu waits for it.
+    bool mtu_settled = false;
+
     // Filled in by discoverServices, so a read or a write finds its
     // characteristic without going back to the peripheral for it.
     std::vector<winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::

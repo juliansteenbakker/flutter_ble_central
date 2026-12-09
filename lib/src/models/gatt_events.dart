@@ -103,8 +103,8 @@ class MtuChange {
   /// Reads the change out of the map the platform sends.
   factory MtuChange.fromPlatform(Map<Object?, Object?> event) {
     return MtuChange(
-      address: event['address'] as String? ?? '',
-      mtu: event['mtu'] as int? ?? 23,
+      address: event['address']! as String,
+      mtu: event['mtu']! as int,
     );
   }
 

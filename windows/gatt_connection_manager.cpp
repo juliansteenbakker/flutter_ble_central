@@ -208,11 +208,6 @@ void GattConnectionManager::Close(const std::string& key) {
         found->second.ValueChanged(token);
       }
     }
-#if defined(NTDDI_WIN10_CO)
-    if (connection.connection_parameters) {
-      connection.connection_parameters.Close();
-    }
-#endif
     if (connection.device && connection.connection_status_token) {
       connection.device.ConnectionStatusChanged(connection.connection_status_token);
     }
@@ -223,6 +218,16 @@ void GattConnectionManager::Close(const std::string& key) {
       connection.session.MaintainConnection(false);
       connection.session.Close();
     }
+#if defined(NTDDI_WIN10_CO)
+    // After the handlers are revoked, and on its own: a failure here must not
+    // skip the rest.
+    if (connection.connection_parameters) {
+      try {
+        connection.connection_parameters.Close();
+      } catch (...) {
+      }
+    }
+#endif
     for (auto& service : connection.services) {
       service.Close();
     }
@@ -323,20 +328,25 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     connection.token = ++next_token_;
     connection.state = ConnectionState::Disconnected;
 
-    // MaintainConnection is what brings the link up; it does not do so at once,
-    // and the radio reports the result through ConnectionStatusChanged.
-    session.MaintainConnection(true);
-    connection.connection_status_token = device.ConnectionStatusChanged(
-        {this, &GattConnectionManager::OnConnectionStatusChanged});
     // Windows negotiates the MTU on its own after the link comes up; this is
-    // the only way to hear about it.
+    // the only way to hear about it. Subscribed before the link is asked for,
+    // so the negotiation cannot slip past.
     connection.max_pdu_size_token = session.MaxPduSizeChanged(
         [this, lifetime, key](GattSession const& sender,
                               winrt::Windows::Foundation::IInspectable const&) {
           if (!lifetime->load()) return;
           PublishMtu(key, static_cast<int>(sender.MaxPduSize()));
         });
+    connection.connection_status_token = device.ConnectionStatusChanged(
+        {this, &GattConnectionManager::OnConnectionStatusChanged});
+    // MaintainConnection is what brings the link up; it does not do so at once,
+    // and the radio reports the result through ConnectionStatusChanged.
+    session.MaintainConnection(true);
+    // A link another app already holds has negotiated before this one saw it.
+    auto negotiated = static_cast<int>(session.MaxPduSize());
+    connection.mtu_settled = negotiated > 23;
     connections_[key] = std::move(connection);
+    if (negotiated > 23) PublishMtu(key, negotiated);
 
     result->Success();
 
@@ -711,6 +721,7 @@ winrt::fire_and_forget GattConnectionManager::PublishMtu(std::string address,
   try {
     co_await ui_thread_;
     if (!lifetime->load()) co_return;
+    if (auto* connection = Find(address)) connection->mtu_settled = true;
     if (on_mtu_) on_mtu_(address, mtu);
   } catch (...) {
     // An exception leaving here would take the process with it.
@@ -923,6 +934,7 @@ winrt::fire_and_forget GattConnectionManager::GetBondState(
 
     // A peripheral Windows has never seen cannot be paired with it.
     auto paired = device && device.DeviceInformation().Pairing().IsPaired();
+    if (device) device.Close();
     result->Success(flutter::EncodableValue(
         static_cast<int>(paired ? BondState::Bonded : BondState::None)));
   } catch (const winrt::hresult_error& error) {
@@ -938,25 +950,30 @@ winrt::fire_and_forget GattConnectionManager::RequestMtu(uint64_t address,
   auto key = std::to_string(address);
 
   try {
-    const auto* connection = Find(key);
+    auto* connection = Find(key);
     if (!connection || !connection->session) {
       result->Error("MTU_ERROR", "Device not connected");
       co_return;
     }
     auto session = connection->session;
+    auto token = connection->token;
 
     // Windows negotiates the MTU on its own shortly after the link comes up.
-    // Until then the session reports the default of 23, so wait briefly
-    // rather than report a size that is about to change.
-    for (int i = 0; i < 10 && session.MaxPduSize() <= 23; i++) {
+    // Until then the session reports the default of 23, so wait briefly, once
+    // per connection, rather than report a size that is about to change.
+    for (int i = 0; i < 10 && !connection->mtu_settled && session.MaxPduSize() <= 23;
+         i++) {
       co_await winrt::resume_after(std::chrono::milliseconds(100));
       co_await ui_thread_;
       if (!lifetime->load()) co_return;
-      if (!Find(key)) {
+      // A reconnect while waiting replaces the session this one reads.
+      connection = Find(key);
+      if (!connection || connection->token != token) {
         result->Error("MTU_ERROR", "Device not connected");
         co_return;
       }
     }
+    connection->mtu_settled = true;
     result->Success(flutter::EncodableValue(static_cast<int>(session.MaxPduSize())));
   } catch (const winrt::hresult_error& error) {
     result->Error("MTU_ERROR", winrt::to_string(error.message()));
@@ -980,9 +997,9 @@ void GattConnectionManager::RequestConnectionPriority(uint64_t address,
           L"Windows.Devices.Bluetooth.BluetoothLEDevice",
           L"RequestPreferredConnectionParameters")) {
     try {
-      // Android's CONNECTION_PRIORITY_HIGH, BALANCED and LOW_POWER.
+      // Android's CONNECTION_PRIORITY_BALANCED (0), HIGH (1) and LOW_POWER (2).
       auto parameters =
-          priority == 0   ? BluetoothLEPreferredConnectionParameters::ThroughputOptimized()
+          priority == 1   ? BluetoothLEPreferredConnectionParameters::ThroughputOptimized()
           : priority == 2 ? BluetoothLEPreferredConnectionParameters::PowerOptimized()
                           : BluetoothLEPreferredConnectionParameters::Balanced();
       if (connection->connection_parameters) {
@@ -1002,6 +1019,9 @@ void GattConnectionManager::RequestConnectionPriority(uint64_t address,
       result->Success();
     } catch (const winrt::hresult_error& error) {
       result->Error("CONNECTION_PRIORITY_ERROR", winrt::to_string(error.message()));
+    } catch (...) {
+      result->Error("CONNECTION_PRIORITY_ERROR",
+                    "Failed to request the connection priority");
     }
     return;
   }

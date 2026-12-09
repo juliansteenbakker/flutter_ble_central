@@ -402,7 +402,7 @@ currently held.
 | `enableTimingStats` | `bool` field | Logs native timing information per scan result |
 
 Connection members. Android serves all of them. Windows serves everything down to
-`removeBond` plus `getBondState` and `requestConnectionPriority`, and Apple
+`removeBond` plus `getBondState` and, on Windows 11, `requestConnectionPriority`, and Apple
 everything down to `readRssi`; both throw `unsupported` for the rest:
 
 | Member | Returns | Description |
