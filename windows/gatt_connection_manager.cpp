@@ -143,10 +143,12 @@ GattConnectionManager::~GattConnectionManager() { CloseAll(); }
 
 void GattConnectionManager::SetCallbacks(StateCallback on_state,
                                          ValueCallback on_value,
-                                         BondCallback on_bond) {
+                                         BondCallback on_bond,
+                                         MtuCallback on_mtu) {
   on_state_ = std::move(on_state);
   on_value_ = std::move(on_value);
   on_bond_ = std::move(on_bond);
+  on_mtu_ = std::move(on_mtu);
 }
 
 GattConnectionManager::Connection* GattConnectionManager::Find(
@@ -209,10 +211,23 @@ void GattConnectionManager::Close(const std::string& key) {
     if (connection.device && connection.connection_status_token) {
       connection.device.ConnectionStatusChanged(connection.connection_status_token);
     }
+    if (connection.session && connection.max_pdu_size_token) {
+      connection.session.MaxPduSizeChanged(connection.max_pdu_size_token);
+    }
     if (connection.session) {
       connection.session.MaintainConnection(false);
       connection.session.Close();
     }
+#if defined(NTDDI_WIN10_CO)
+    // After the handlers are revoked, and on its own: a failure here must not
+    // skip the rest.
+    if (connection.connection_parameters) {
+      try {
+        connection.connection_parameters.Close();
+      } catch (...) {
+      }
+    }
+#endif
     for (auto& service : connection.services) {
       service.Close();
     }
@@ -244,16 +259,6 @@ ConnectionState GattConnectionManager::GetConnectionState(
                : connection->state;
   } catch (...) {
     return ConnectionState::Disconnected;
-  }
-}
-
-int GattConnectionManager::GetMtu(uint64_t address) const {
-  const auto* connection = Find(std::to_string(address));
-  if (!connection || !connection->session) return 0;
-  try {
-    return static_cast<int>(connection->session.MaxPduSize());
-  } catch (...) {
-    return 0;
   }
 }
 
@@ -323,12 +328,25 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     connection.token = ++next_token_;
     connection.state = ConnectionState::Disconnected;
 
+    // Windows negotiates the MTU on its own after the link comes up; this is
+    // the only way to hear about it. Subscribed before the link is asked for,
+    // so the negotiation cannot slip past.
+    connection.max_pdu_size_token = session.MaxPduSizeChanged(
+        [this, lifetime, key](GattSession const& sender,
+                              winrt::Windows::Foundation::IInspectable const&) {
+          if (!lifetime->load()) return;
+          PublishMtu(key, static_cast<int>(sender.MaxPduSize()));
+        });
+    connection.connection_status_token = device.ConnectionStatusChanged(
+        {this, &GattConnectionManager::OnConnectionStatusChanged});
     // MaintainConnection is what brings the link up; it does not do so at once,
     // and the radio reports the result through ConnectionStatusChanged.
     session.MaintainConnection(true);
-    connection.connection_status_token = device.ConnectionStatusChanged(
-        {this, &GattConnectionManager::OnConnectionStatusChanged});
+    // A link another app already holds has negotiated before this one saw it.
+    auto negotiated = static_cast<int>(session.MaxPduSize());
+    connection.mtu_settled = negotiated > 23;
     connections_[key] = std::move(connection);
+    if (negotiated > 23) PublishMtu(key, negotiated);
 
     result->Success();
 
@@ -697,6 +715,19 @@ winrt::fire_and_forget GattConnectionManager::PublishValue(
   }
 }
 
+winrt::fire_and_forget GattConnectionManager::PublishMtu(std::string address,
+                                                        int mtu) {
+  auto lifetime = alive_;
+  try {
+    co_await ui_thread_;
+    if (!lifetime->load()) co_return;
+    if (auto* connection = Find(address)) connection->mtu_settled = true;
+    if (on_mtu_) on_mtu_(address, mtu);
+  } catch (...) {
+    // An exception leaving here would take the process with it.
+  }
+}
+
 winrt::fire_and_forget GattConnectionManager::ReadDescriptor(
     uint64_t address, winrt::guid service_uuid, winrt::guid characteristic_uuid,
     winrt::guid descriptor_uuid, MethodResult result) {
@@ -890,6 +921,114 @@ winrt::fire_and_forget GattConnectionManager::RemoveBond(uint64_t address,
   } catch (...) {
     result->Error("BOND_ERROR", "Failed to remove the bond");
   }
+}
+
+winrt::fire_and_forget GattConnectionManager::GetBondState(
+    uint64_t address, MethodResult result) {
+  auto lifetime = alive_;
+
+  try {
+    auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
+    co_await ui_thread_;
+    if (!lifetime->load()) co_return;
+
+    // A peripheral Windows has never seen cannot be paired with it.
+    auto paired = device && device.DeviceInformation().Pairing().IsPaired();
+    if (device) device.Close();
+    result->Success(flutter::EncodableValue(
+        static_cast<int>(paired ? BondState::Bonded : BondState::None)));
+  } catch (const winrt::hresult_error& error) {
+    result->Error("BOND_ERROR", winrt::to_string(error.message()));
+  } catch (...) {
+    result->Error("BOND_ERROR", "Failed to read the bond state");
+  }
+}
+
+winrt::fire_and_forget GattConnectionManager::RequestMtu(uint64_t address,
+                                                         MethodResult result) {
+  auto lifetime = alive_;
+  auto key = std::to_string(address);
+
+  try {
+    auto* connection = Find(key);
+    if (!connection || !connection->session) {
+      result->Error("MTU_ERROR", "Device not connected");
+      co_return;
+    }
+    auto session = connection->session;
+    auto token = connection->token;
+
+    // Windows negotiates the MTU on its own shortly after the link comes up.
+    // Until then the session reports the default of 23, so wait briefly, once
+    // per connection, rather than report a size that is about to change.
+    for (int i = 0; i < 10 && !connection->mtu_settled && session.MaxPduSize() <= 23;
+         i++) {
+      co_await winrt::resume_after(std::chrono::milliseconds(100));
+      co_await ui_thread_;
+      if (!lifetime->load()) co_return;
+      // A reconnect while waiting replaces the session this one reads.
+      connection = Find(key);
+      if (!connection || connection->token != token) {
+        result->Error("MTU_ERROR", "Device not connected");
+        co_return;
+      }
+    }
+    connection->mtu_settled = true;
+    result->Success(flutter::EncodableValue(static_cast<int>(session.MaxPduSize())));
+  } catch (const winrt::hresult_error& error) {
+    result->Error("MTU_ERROR", winrt::to_string(error.message()));
+  } catch (...) {
+    result->Error("MTU_ERROR", "Failed to read the MTU");
+  }
+}
+
+void GattConnectionManager::RequestConnectionPriority(uint64_t address,
+                                                      int priority,
+                                                      MethodResult result) {
+  auto* connection = Find(std::to_string(address));
+  if (!connection || !connection->device) {
+    result->Error("CONNECTION_PRIORITY_ERROR", "Device not connected");
+    return;
+  }
+
+#if defined(NTDDI_WIN10_CO)
+  // Preferred connection parameters arrived with Windows 11.
+  if (winrt::Windows::Foundation::Metadata::ApiInformation::IsMethodPresent(
+          L"Windows.Devices.Bluetooth.BluetoothLEDevice",
+          L"RequestPreferredConnectionParameters")) {
+    try {
+      // Android's CONNECTION_PRIORITY_BALANCED (0), HIGH (1) and LOW_POWER (2).
+      auto parameters =
+          priority == 1   ? BluetoothLEPreferredConnectionParameters::ThroughputOptimized()
+          : priority == 2 ? BluetoothLEPreferredConnectionParameters::PowerOptimized()
+                          : BluetoothLEPreferredConnectionParameters::Balanced();
+      if (connection->connection_parameters) {
+        connection->connection_parameters.Close();
+        connection->connection_parameters = nullptr;
+      }
+      auto request =
+          connection->device.RequestPreferredConnectionParameters(parameters);
+      if (request.Status() !=
+          BluetoothLEPreferredConnectionParametersRequestStatus::Success) {
+        request.Close();
+        result->Error("CONNECTION_PRIORITY_ERROR",
+                      "Windows refused the connection parameters");
+        return;
+      }
+      connection->connection_parameters = request;
+      result->Success();
+    } catch (const winrt::hresult_error& error) {
+      result->Error("CONNECTION_PRIORITY_ERROR", winrt::to_string(error.message()));
+    } catch (...) {
+      result->Error("CONNECTION_PRIORITY_ERROR",
+                    "Failed to request the connection priority");
+    }
+    return;
+  }
+#endif
+
+  result->Error("unsupported",
+                "requestConnectionPriority needs Windows 11 or later");
 }
 
 }  // namespace flutter_ble_central

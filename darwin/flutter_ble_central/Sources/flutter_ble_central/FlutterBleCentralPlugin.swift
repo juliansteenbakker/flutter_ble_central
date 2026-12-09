@@ -42,6 +42,7 @@ public class FlutterBleCentralPlugin: NSObject, FlutterPlugin {
     /// a missing channel. Core Bluetooth exposes no pairing API, so nothing is
     /// ever published here.
     private let bondStateHandler: ConnectionEventHandler
+    private let mtuChangedHandler: ConnectionEventHandler
 
     /**
      Initializes the plugin with scan and state change handlers.
@@ -52,19 +53,22 @@ public class FlutterBleCentralPlugin: NSObject, FlutterPlugin {
        - connectionStateHandler: The handler for publishing connection state changes.
        - characteristicValueHandler: The handler for publishing notified values.
        - bondStateHandler: The handler for the bond state stream, unused on Apple.
+       - mtuChangedHandler: The handler for the MTU stream, unused on Apple.
      */
     init(
         scanResultHandler: ScanResultHandler,
         stateChangedHandler: StateChangedHandler,
         connectionStateHandler: ConnectionEventHandler,
         characteristicValueHandler: ConnectionEventHandler,
-        bondStateHandler: ConnectionEventHandler
+        bondStateHandler: ConnectionEventHandler,
+        mtuChangedHandler: ConnectionEventHandler
     ) {
         self.scanResultHandler = scanResultHandler
         self.stateChangedHandler = stateChangedHandler
         self.connectionStateHandler = connectionStateHandler
         self.characteristicValueHandler = characteristicValueHandler
         self.bondStateHandler = bondStateHandler
+        self.mtuChangedHandler = mtuChangedHandler
         self.flutterBleCentralManager = FlutterBleCentralManager(
             scanResultHandler: scanResultHandler,
             stateChangedHandler: stateChangedHandler,
@@ -111,6 +115,10 @@ public class FlutterBleCentralPlugin: NSObject, FlutterPlugin {
             bondStateHandler: ConnectionEventHandler(
                 registrar: registrar,
                 name: "dev.steenbakker.flutter_ble_central/bond_state"
+            ),
+            mtuChangedHandler: ConnectionEventHandler(
+                registrar: registrar,
+                name: "dev.steenbakker.flutter_ble_central/mtu_changed"
             )
         )
         registrar.addMethodCallDelegate(instance, channel: channel)

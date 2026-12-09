@@ -52,6 +52,13 @@ std::optional<bool> ReadBool(const EncodableMap& arguments, const char* key) {
   return std::nullopt;
 }
 
+std::optional<int32_t> ReadInt(const EncodableMap& arguments, const char* key) {
+  auto it = arguments.find(EncodableValue(key));
+  if (it == arguments.end()) return std::nullopt;
+  if (const auto* value = std::get_if<int32_t>(&it->second)) return *value;
+  return std::nullopt;
+}
+
 // Accepts both the byte buffer Dart sends for a Uint8List and the list of ints
 // it falls back to.
 std::optional<std::vector<uint8_t>> ReadBytes(const EncodableMap& arguments,
@@ -159,6 +166,9 @@ auto event_scan_result =
   auto event_bond_state =
       connection_stream("dev.steenbakker.flutter_ble_central/bond_state",
                         &plugin->bond_state_sink_);
+  auto event_mtu_changed =
+      connection_stream("dev.steenbakker.flutter_ble_central/mtu_changed",
+                        &plugin->mtu_changed_sink_);
 
   registrar->AddPlugin(std::move(plugin));
 }
@@ -193,6 +203,14 @@ FlutterBleCentralPlugin::FlutterBleCentralPlugin() {
           bond_state_sink_->Success(EncodableValue(EncodableMap{
               {EncodableValue("address"), EncodableValue(address)},
               {EncodableValue("bondState"), EncodableValue(static_cast<int>(state))},
+          }));
+        }
+      },
+      [this](const std::string& address, int mtu) {
+        if (mtu_changed_sink_) {
+          mtu_changed_sink_->Success(EncodableValue(EncodableMap{
+              {EncodableValue("address"), EncodableValue(address)},
+              {EncodableValue("mtu"), EncodableValue(mtu)},
           }));
         }
       });
@@ -441,9 +459,8 @@ void FlutterBleCentralPlugin::HandleConnectionMethod(
   // Windows exposes no way to serve these, so they are refused by name rather
   // than left to fail as a missing plugin.
   if (method == "readRssi" || method == "setPreferredPhy" || method == "readPhy" ||
-      method == "requestConnectionPriority" || method == "beginReliableWrite" ||
-      method == "executeReliableWrite" || method == "abortReliableWrite" ||
-      method == "getBondState") {
+      method == "beginReliableWrite" || method == "executeReliableWrite" ||
+      method == "abortReliableWrite") {
     ReportUnsupported(method, std::move(result));
     return;
   }
@@ -521,12 +538,12 @@ void FlutterBleCentralPlugin::HandleConnectionMethod(
   } else if (method == "requestMtu") {
     // Windows negotiates the MTU itself and offers no way to ask for one, so
     // the requested size is ignored and the negotiated one is reported.
-    auto mtu = gatt_->GetMtu(address);
-    if (mtu == 0) {
-      result->Error("MTU_ERROR", "Device not connected");
-    } else {
-      result->Success(EncodableValue(mtu));
-    }
+    gatt_->RequestMtu(address, std::move(result));
+  } else if (method == "requestConnectionPriority") {
+    gatt_->RequestConnectionPriority(
+        address, ReadInt(*arguments, "priority").value_or(1), std::move(result));
+  } else if (method == "getBondState") {
+    gatt_->GetBondState(address, std::move(result));
   } else if (method == "createBond") {
     gatt_->CreateBond(address, std::move(result));
   } else if (method == "removeBond") {

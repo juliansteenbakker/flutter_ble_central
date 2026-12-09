@@ -9,10 +9,12 @@
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
 #include <winrt/Windows.Devices.Enumeration.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 
 #include <flutter/standard_method_codec.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -80,6 +82,7 @@ class GattConnectionManager {
                                            const std::vector<uint8_t>& value)>;
   using BondCallback =
       std::function<void(const std::string& address, BondState state)>;
+  using MtuCallback = std::function<void(const std::string& address, int mtu)>;
 
   GattConnectionManager(std::shared_ptr<std::atomic_bool> alive,
                         winrt::apartment_context ui_thread);
@@ -89,7 +92,7 @@ class GattConnectionManager {
   GattConnectionManager& operator=(const GattConnectionManager&) = delete;
 
   void SetCallbacks(StateCallback on_state, ValueCallback on_value,
-                    BondCallback on_bond);
+                    BondCallback on_bond, MtuCallback on_mtu);
 
   // Each of these answers `result` exactly once, and only after the radio is
   // done. None of them lets an exception escape.
@@ -122,10 +125,13 @@ class GattConnectionManager {
                                          MethodResult result);
   winrt::fire_and_forget CreateBond(uint64_t address, MethodResult result);
   winrt::fire_and_forget RemoveBond(uint64_t address, MethodResult result);
+  winrt::fire_and_forget GetBondState(uint64_t address, MethodResult result);
+  winrt::fire_and_forget RequestMtu(uint64_t address, MethodResult result);
+  void RequestConnectionPriority(uint64_t address, int priority,
+                                 MethodResult result);
 
   // Answered from what is already known, so these stay synchronous.
   ConnectionState GetConnectionState(uint64_t address) const;
-  int GetMtu(uint64_t address) const;
 
   // Drops every connection. Called while the plugin is being torn down, so it
   // revokes before it releases.
@@ -137,6 +143,11 @@ class GattConnectionManager {
     winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession
         session{nullptr};
     winrt::event_token connection_status_token{};
+    winrt::event_token max_pdu_size_token{};
+
+    // Whether the MTU Windows negotiates on its own has landed, or has been
+    // waited for once; until then requestMtu waits for it.
+    bool mtu_settled = false;
 
     // Filled in by discoverServices, so a read or a write finds its
     // characteristic without going back to the peripheral for it.
@@ -154,6 +165,14 @@ class GattConnectionManager {
     // Bumped by every connect and disconnect, so an operation still in flight
     // cannot report against the connection that replaced it.
     uint32_t token = 0;
+
+#if defined(NTDDI_WIN10_CO)
+    // Windows applies preferred connection parameters only while the request
+    // that asked for them stays open.
+    winrt::Windows::Devices::Bluetooth::
+        BluetoothLEPreferredConnectionParametersRequest connection_parameters{
+            nullptr};
+#endif
   };
 
   // The connection for this address, or nullptr when there is none. UI thread.
@@ -187,12 +206,16 @@ class GattConnectionManager {
                                       std::string characteristic_uuid,
                                       std::vector<uint8_t> value);
 
+  // Hands a new MTU to Dart, from the thread pool the same way.
+  winrt::fire_and_forget PublishMtu(std::string address, int mtu);
+
   std::shared_ptr<std::atomic_bool> alive_;
   winrt::apartment_context ui_thread_;
 
   StateCallback on_state_;
   ValueCallback on_value_;
   BondCallback on_bond_;
+  MtuCallback on_mtu_;
 
   std::map<std::string, Connection> connections_;
 

@@ -279,11 +279,18 @@ Windows differs in a few places, because WinRT does not expose the same controls
 - `connect` ignores its `timeout`. There is no attempt to give up on: the radio
   is asked to hold the link open and keeps trying until `disconnect`. Android and
   Apple both stop after `timeout` seconds.
-- `requestMtu` reports the MTU the connection already negotiated; the size asked
-  for is ignored, since Windows negotiates it itself.
-- `readRssi`, `readPhy`, `setPreferredPhy`, `requestConnectionPriority`,
-  `getBondState` and the reliable write trio throw a `PlatformException` with code
-  `unsupported`. None of them has a WinRT equivalent.
+- `requestMtu` reports the MTU the connection negotiated; the size asked for is
+  ignored, since Windows negotiates it itself. Right after connecting it waits up
+  to a second for that negotiation, so it does not report the default of 23.
+  `onMtuChanged` reports the negotiation whenever it lands.
+- `requestConnectionPriority` needs Windows 11, and throws `unsupported` on
+  Windows 10. The parameters stay in effect until the next request or until the
+  connection closes.
+- `getBondState` reports `bonded` or `none`; Windows has no state for a pairing
+  in progress.
+- `readRssi`, `readPhy`, `setPreferredPhy` and the reliable write trio throw a
+  `PlatformException` with code `unsupported`. None of them has a WinRT
+  equivalent.
 - `createBond` accepts only the pairing ceremony that needs no passkey, which
   covers most peripherals. One that asks for a passkey or a numeric comparison is
   refused, and the refusal arrives on `onBondStateChanged` as `none`.
@@ -300,6 +307,7 @@ Apple differs too, because Core Bluetooth hides more of the link:
 - Core Bluetooth has no pairing API at all, so `createBond`, `removeBond` and
   `getBondState` throw `unsupported` and `onBondStateChanged` never emits. Pairing
   happens on its own when a peripheral asks for it.
+- `onMtuChanged` never emits, since Core Bluetooth does not report a change.
 - `readPhy`, `setPreferredPhy`, `requestConnectionPriority` and the reliable write
   trio throw `unsupported`. `readRssi` does work, unlike on Windows.
 
@@ -394,8 +402,8 @@ currently held.
 | `enableTimingStats` | `bool` field | Logs native timing information per scan result |
 
 Connection members. Android serves all of them. Windows serves everything down to
-`removeBond`, and Apple everything down to `readRssi`; both throw `unsupported`
-for the rest:
+`removeBond` plus `getBondState` and, on Windows 11, `requestConnectionPriority`, and Apple
+everything down to `readRssi`; both throw `unsupported` for the rest:
 
 | Member | Returns | Description |
 | --- | --- | --- |

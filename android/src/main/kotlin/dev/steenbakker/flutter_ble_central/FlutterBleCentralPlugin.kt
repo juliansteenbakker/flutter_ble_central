@@ -25,6 +25,7 @@ import androidx.core.content.ContextCompat
 import dev.steenbakker.flutter_ble_central.FlutterBleCentralManager.Companion.REQUEST_ENABLE_BT
 import dev.steenbakker.flutter_ble_central.FlutterBleCentralManager.Companion.REQUEST_PERMISSION_BT
 import dev.steenbakker.flutter_ble_central.handlers.BondStateHandler
+import dev.steenbakker.flutter_ble_central.handlers.MtuChangedHandler
 import dev.steenbakker.flutter_ble_central.handlers.CharacteristicValueHandler
 import dev.steenbakker.flutter_ble_central.handlers.ConnectionStateHandler
 import dev.steenbakker.flutter_ble_central.handlers.ScanErrorHandler
@@ -78,6 +79,7 @@ class FlutterBleCentralPlugin :
 
   /** Handler for reporting bond state changes to Flutter. */
   private lateinit var bondStateHandler: BondStateHandler
+  private lateinit var mtuChangedHandler: MtuChangedHandler
 
   /** BLE manager responsible for low-level Bluetooth operations. */
   private var flutterBleCentralManager: FlutterBleCentralManager? = null
@@ -155,12 +157,14 @@ class FlutterBleCentralPlugin :
     connectionStateHandler = ConnectionStateHandler(flutterPluginBinding)
     characteristicValueHandler = CharacteristicValueHandler(flutterPluginBinding)
     bondStateHandler = BondStateHandler(flutterPluginBinding)
+    mtuChangedHandler = MtuChangedHandler(flutterPluginBinding)
     flutterBleCentralManager = FlutterBleCentralManager(flutterPluginBinding.applicationContext)
     gattConnectionManager = GattConnectionManager(
       flutterPluginBinding.applicationContext,
       connectionStateHandler,
       characteristicValueHandler,
-      bondStateHandler
+      bondStateHandler,
+      mtuChangedHandler
     )
   }
 

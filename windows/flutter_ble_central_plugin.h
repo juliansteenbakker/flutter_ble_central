@@ -81,6 +81,7 @@ class FlutterBleCentralPlugin : public flutter::Plugin, public flutter::StreamHa
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> connection_state_sink_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> characteristic_value_sink_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> bond_state_sink_;
+  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> mtu_changed_sink_;
 
   // Serves the GATT client half. Created once the plugin is up, so that it can
   // be handed the apartment this plugin was registered on.
