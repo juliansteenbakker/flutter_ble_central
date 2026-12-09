@@ -18,10 +18,12 @@ import dev.steenbakker.flutter_ble_central.handlers.ScanResultHandler
  *
  * @property scanResultHandler Handles forwarding scan results to Flutter.
  * @property errorHandler Handles forwarding scan errors to Flutter.
+ * @property onFailed Called when Android reports the scan failed, so the plugin can drop it.
  */
 class ScanResultCallback(
     private val scanResultHandler: ScanResultHandler,
-    private val errorHandler: ScanErrorHandler
+    private val errorHandler: ScanErrorHandler,
+    private val onFailed: (ScanResultCallback, Int) -> Unit = { _, _ -> }
 ) : ScanCallback() {
 
     /**
@@ -43,6 +45,7 @@ class ScanResultCallback(
      */
     override fun onScanFailed(errorCode: Int) {
         super.onScanFailed(errorCode)
+        onFailed(this, errorCode)
         errorHandler.publish(errorCode)
     }
 
