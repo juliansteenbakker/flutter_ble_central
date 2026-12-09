@@ -80,6 +80,11 @@ class FlutterBleCentral {
     'dev.steenbakker.flutter_ble_central/bond_state',
   );
 
+  /// Event Channel used to receive MTU changes
+  final EventChannel _mtuChangedEventChannel = const EventChannel(
+    'dev.steenbakker.flutter_ble_central/mtu_changed',
+  );
+
   Stream<ScanResult>? _scanResult;
   StreamTransformer<dynamic, ScanResult>? _scanResultTransformer;
 
@@ -88,6 +93,7 @@ class FlutterBleCentral {
   Stream<ConnectionStateChange>? _connectionState;
   Stream<CharacteristicValue>? _characteristicValue;
   Stream<BondStateChange>? _bondState;
+  Stream<MtuChange>? _mtu;
 
   /// Start scanning. Takes [ScanSettings] as an input.
   ///
@@ -254,6 +260,17 @@ class FlutterBleCentral {
               BondStateChange.fromPlatform(event as Map<Object?, Object?>),
         );
     return _bondState!;
+  }
+
+  /// Emits whenever a connection's MTU changes, whether this app asked for it
+  /// with [requestMtu] or the platform negotiated it on its own, as Windows
+  /// does after connecting. Android and Windows; Core Bluetooth reports no
+  /// such change, so nothing is ever published here on Apple.
+  Stream<MtuChange> get onMtuChanged {
+    return _mtu ??= _mtuChangedEventChannel.receiveBroadcastStream().map(
+          (dynamic event) =>
+              MtuChange.fromPlatform(event as Map<Object?, Object?>),
+        );
   }
 
   /// Returns Stream of characteristic value notifications.

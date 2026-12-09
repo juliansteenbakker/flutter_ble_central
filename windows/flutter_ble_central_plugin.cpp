@@ -166,6 +166,9 @@ auto event_scan_result =
   auto event_bond_state =
       connection_stream("dev.steenbakker.flutter_ble_central/bond_state",
                         &plugin->bond_state_sink_);
+  auto event_mtu_changed =
+      connection_stream("dev.steenbakker.flutter_ble_central/mtu_changed",
+                        &plugin->mtu_changed_sink_);
 
   registrar->AddPlugin(std::move(plugin));
 }
@@ -200,6 +203,14 @@ FlutterBleCentralPlugin::FlutterBleCentralPlugin() {
           bond_state_sink_->Success(EncodableValue(EncodableMap{
               {EncodableValue("address"), EncodableValue(address)},
               {EncodableValue("bondState"), EncodableValue(static_cast<int>(state))},
+          }));
+        }
+      },
+      [this](const std::string& address, int mtu) {
+        if (mtu_changed_sink_) {
+          mtu_changed_sink_->Success(EncodableValue(EncodableMap{
+              {EncodableValue("address"), EncodableValue(address)},
+              {EncodableValue("mtu"), EncodableValue(mtu)},
           }));
         }
       });

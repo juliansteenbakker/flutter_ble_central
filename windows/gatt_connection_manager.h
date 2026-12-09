@@ -82,6 +82,7 @@ class GattConnectionManager {
                                            const std::vector<uint8_t>& value)>;
   using BondCallback =
       std::function<void(const std::string& address, BondState state)>;
+  using MtuCallback = std::function<void(const std::string& address, int mtu)>;
 
   GattConnectionManager(std::shared_ptr<std::atomic_bool> alive,
                         winrt::apartment_context ui_thread);
@@ -91,7 +92,7 @@ class GattConnectionManager {
   GattConnectionManager& operator=(const GattConnectionManager&) = delete;
 
   void SetCallbacks(StateCallback on_state, ValueCallback on_value,
-                    BondCallback on_bond);
+                    BondCallback on_bond, MtuCallback on_mtu);
 
   // Each of these answers `result` exactly once, and only after the radio is
   // done. None of them lets an exception escape.
@@ -142,6 +143,7 @@ class GattConnectionManager {
     winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession
         session{nullptr};
     winrt::event_token connection_status_token{};
+    winrt::event_token max_pdu_size_token{};
 
     // Filled in by discoverServices, so a read or a write finds its
     // characteristic without going back to the peripheral for it.
@@ -200,12 +202,16 @@ class GattConnectionManager {
                                       std::string characteristic_uuid,
                                       std::vector<uint8_t> value);
 
+  // Hands a new MTU to Dart, from the thread pool the same way.
+  winrt::fire_and_forget PublishMtu(std::string address, int mtu);
+
   std::shared_ptr<std::atomic_bool> alive_;
   winrt::apartment_context ui_thread_;
 
   StateCallback on_state_;
   ValueCallback on_value_;
   BondCallback on_bond_;
+  MtuCallback on_mtu_;
 
   std::map<std::string, Connection> connections_;
 

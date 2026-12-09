@@ -12,6 +12,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import dev.steenbakker.flutter_ble_central.handlers.BondStateHandler
+import dev.steenbakker.flutter_ble_central.handlers.MtuChangedHandler
 import dev.steenbakker.flutter_ble_central.handlers.ConnectionStateHandler
 import dev.steenbakker.flutter_ble_central.handlers.CharacteristicValueHandler
 import java.util.*
@@ -31,7 +32,8 @@ class GattConnectionManager(
     private val context: Context,
     private val connectionStateHandler: ConnectionStateHandler,
     private val characteristicValueHandler: CharacteristicValueHandler,
-    private val bondStateHandler: BondStateHandler
+    private val bondStateHandler: BondStateHandler,
+    private val mtuChangedHandler: MtuChangedHandler
 ) {
     companion object {
         private const val TAG = "GattConnectionManager"
@@ -707,6 +709,7 @@ class GattConnectionManager(
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
                 val callbacks = mtuCallbacks.remove(address)
                 if (status == BluetoothGatt.GATT_SUCCESS) {
+                    mtuChangedHandler.publishMtu(address, mtu)
                     callbacks?.first?.invoke(mtu)
                 } else {
                     callbacks?.second?.invoke("Failed to change MTU: ${getGattStatusMessage(status)}")

@@ -368,6 +368,13 @@ void main() {
       expect(event.address, 'AA:BB');
       expect(event.state, BondState.bonded);
     });
+
+    test('an MTU change', () {
+      final event = MtuChange.fromPlatform({'address': 'AA:BB', 'mtu': 247});
+
+      expect(event.address, 'AA:BB');
+      expect(event.mtu, 247);
+    });
   });
 
   group('settings shortcuts', () {

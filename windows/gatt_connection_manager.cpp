@@ -143,10 +143,12 @@ GattConnectionManager::~GattConnectionManager() { CloseAll(); }
 
 void GattConnectionManager::SetCallbacks(StateCallback on_state,
                                          ValueCallback on_value,
-                                         BondCallback on_bond) {
+                                         BondCallback on_bond,
+                                         MtuCallback on_mtu) {
   on_state_ = std::move(on_state);
   on_value_ = std::move(on_value);
   on_bond_ = std::move(on_bond);
+  on_mtu_ = std::move(on_mtu);
 }
 
 GattConnectionManager::Connection* GattConnectionManager::Find(
@@ -213,6 +215,9 @@ void GattConnectionManager::Close(const std::string& key) {
 #endif
     if (connection.device && connection.connection_status_token) {
       connection.device.ConnectionStatusChanged(connection.connection_status_token);
+    }
+    if (connection.session && connection.max_pdu_size_token) {
+      connection.session.MaxPduSizeChanged(connection.max_pdu_size_token);
     }
     if (connection.session) {
       connection.session.MaintainConnection(false);
@@ -323,6 +328,14 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     session.MaintainConnection(true);
     connection.connection_status_token = device.ConnectionStatusChanged(
         {this, &GattConnectionManager::OnConnectionStatusChanged});
+    // Windows negotiates the MTU on its own after the link comes up; this is
+    // the only way to hear about it.
+    connection.max_pdu_size_token = session.MaxPduSizeChanged(
+        [this, lifetime, key](GattSession const& sender,
+                              winrt::Windows::Foundation::IInspectable const&) {
+          if (!lifetime->load()) return;
+          PublishMtu(key, static_cast<int>(sender.MaxPduSize()));
+        });
     connections_[key] = std::move(connection);
 
     result->Success();
@@ -687,6 +700,18 @@ winrt::fire_and_forget GattConnectionManager::PublishValue(
     co_await ui_thread_;
     if (!lifetime->load()) co_return;
     if (on_value_) on_value_(address, service_uuid, characteristic_uuid, value);
+  } catch (...) {
+    // An exception leaving here would take the process with it.
+  }
+}
+
+winrt::fire_and_forget GattConnectionManager::PublishMtu(std::string address,
+                                                        int mtu) {
+  auto lifetime = alive_;
+  try {
+    co_await ui_thread_;
+    if (!lifetime->load()) co_return;
+    if (on_mtu_) on_mtu_(address, mtu);
   } catch (...) {
     // An exception leaving here would take the process with it.
   }
