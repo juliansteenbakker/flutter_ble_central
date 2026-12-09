@@ -8,7 +8,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_ble_central/src/models/enums/bond_state.dart';
 import 'package:flutter_ble_central/src/models/enums/central_bluetooth_state.dart';
