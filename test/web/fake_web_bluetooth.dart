@@ -76,10 +76,11 @@ class FakeDevice {
 
   final _Listeners _listeners = _Listeners();
   bool _connected = false;
+  bool _busy = false;
 
   late final JSObject js = createJSInteropWrapper(this);
   late final JSObject _server = createJSInteropWrapper(_Server(this));
-  late final _Characteristic _echo = _Characteristic();
+  late final _Characteristic _echo = _Characteristic(this);
 
   String get id => 'device-1';
 
@@ -92,6 +93,21 @@ class FakeDevice {
 
   void removeEventListener(String type, JSFunction listener) =>
       _listeners.remove(type, listener);
+
+  /// Completes with [value] a moment later, or rejects at once when another
+  /// operation is still running, as browsers do.
+  JSPromise<T> _operation<T extends JSAny?>(T Function() value) {
+    if (_busy) {
+      return _reject(
+        DOMException('GATT operation already in progress.', 'NetworkError'),
+      ) as JSPromise<T>;
+    }
+    _busy = true;
+    return Future<T>.delayed(const Duration(milliseconds: 5), () {
+      _busy = false;
+      return value();
+    }).toJS;
+  }
 
   /// Drops the link, as if the peripheral went away.
   void dropLink() {
@@ -148,12 +164,16 @@ class _Properties {
 
 @JSExport()
 class _Characteristic {
+  _Characteristic(this._device);
+
+  final FakeDevice _device;
   final _Listeners _listeners = _Listeners();
   Uint8List _value = Uint8List.fromList([0]);
   bool _notifying = false;
 
   late final JSObject js = createJSInteropWrapper(this);
-  late final JSObject _descriptor = createJSInteropWrapper(_Descriptor());
+  late final JSObject _descriptor =
+      createJSInteropWrapper(_Descriptor(_device));
 
   String get uuid => echoCharacteristic;
 
@@ -161,7 +181,7 @@ class _Characteristic {
 
   JSDataView get value => ByteData.sublistView(_value).toJS;
 
-  JSPromise<JSDataView> readValue() => Future.value(value).toJS;
+  JSPromise<JSDataView> readValue() => _device._operation(() => value);
 
   JSPromise<JSAny?> writeValueWithResponse(JSUint8Array value) =>
       _write(value.toDart);
@@ -169,28 +189,28 @@ class _Characteristic {
   JSPromise<JSAny?> writeValueWithoutResponse(JSUint8Array value) =>
       _write(value.toDart);
 
-  JSPromise<JSAny?> _write(Uint8List value) {
-    _value = Uint8List.fromList(value);
-    if (_notifying) {
-      // Two in a row, reusing one buffer the way browsers do.
-      _listeners.dispatch('characteristicvaluechanged');
-      for (var i = 0; i < _value.length; i++) {
-        _value[i] = (_value[i] + 1) & 0xFF;
-      }
-      _listeners.dispatch('characteristicvaluechanged');
-    }
-    return Future<JSAny?>.value().toJS;
-  }
+  JSPromise<JSAny?> _write(Uint8List value) => _device._operation(() {
+        _value = Uint8List.fromList(value);
+        if (_notifying) {
+          // Two in a row, reusing one buffer the way browsers do.
+          _listeners.dispatch('characteristicvaluechanged');
+          for (var i = 0; i < _value.length; i++) {
+            _value[i] = (_value[i] + 1) & 0xFF;
+          }
+          _listeners.dispatch('characteristicvaluechanged');
+        }
+        return null;
+      });
 
-  JSPromise<JSObject> startNotifications() {
-    _notifying = true;
-    return Future.value(js).toJS;
-  }
+  JSPromise<JSObject> startNotifications() => _device._operation(() {
+        _notifying = true;
+        return js;
+      });
 
-  JSPromise<JSObject> stopNotifications() {
-    _notifying = false;
-    return Future.value(js).toJS;
-  }
+  JSPromise<JSObject> stopNotifications() => _device._operation(() {
+        _notifying = false;
+        return js;
+      });
 
   JSPromise<JSArray<JSObject>> getDescriptors() =>
       Future.value([_descriptor].toJS).toJS;
@@ -204,15 +224,18 @@ class _Characteristic {
 
 @JSExport()
 class _Descriptor {
+  _Descriptor(this._device);
+
+  final FakeDevice _device;
+
   String get uuid => echoDescriptor;
 
-  JSPromise<JSDataView> readValue() {
-    final value = Uint8List.fromList('Echo'.codeUnits);
-    return Future.value(ByteData.sublistView(value).toJS).toJS;
-  }
+  JSPromise<JSDataView> readValue() => _device._operation(
+        () => ByteData.sublistView(Uint8List.fromList('Echo'.codeUnits)).toJS,
+      );
 
   JSPromise<JSAny?> writeValue(JSUint8Array value) =>
-      Future<JSAny?>.value().toJS;
+      _device._operation(() => null);
 }
 
 @JS('Promise.reject')
