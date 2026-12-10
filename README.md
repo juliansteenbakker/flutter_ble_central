@@ -332,12 +332,12 @@ Linux talks to BlueZ over D-Bus, which also limits what an app can choose:
   as on Windows.
 - `requestMtu` reports the MTU BlueZ negotiated (BlueZ 5.62 and later; 23 before
   that). `onMtuChanged` reports it after `discoverServices`.
-- `readRssi` reports the strength of the last advertisement seen.
 - `createBond` pairs through the agent BlueZ already has, which in a desktop session
   asks the user if the peripheral needs a passkey. `removeBond` forgets the
   peripheral, which BlueZ only does together with its bond.
-- `requestConnectionPriority`, `readPhy`, `setPreferredPhy`, the reliable write trio
-  and the settings shortcuts throw `unsupported`.
+- `readRssi`, `requestConnectionPriority`, `readPhy`, `setPreferredPhy`, the
+  reliable write trio and the settings shortcuts throw `unsupported`. BlueZ only
+  reports the strength of advertisements, not of a connection.
 
 The web goes through Web Bluetooth, where the browser decides what a page may do:
 

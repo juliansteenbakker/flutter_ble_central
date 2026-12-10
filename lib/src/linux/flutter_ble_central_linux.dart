@@ -31,8 +31,9 @@ const _bondBonded = 12;
 /// The Linux implementation, over BlueZ on the system D-Bus.
 ///
 /// Addresses are the `AA:BB:CC:DD:EE:FF` form BlueZ uses. BlueZ chooses the
-/// MTU, connection interval and PHY itself, so the calls that set them throw
-/// `unsupported`, as does reliable write.
+/// MTU, connection interval and PHY itself; `requestMtu` reports the MTU in
+/// use, and the calls that set the others throw `unsupported`, as do reliable
+/// write and `readRssi`.
 class FlutterBleCentralLinux extends BleCentralPlatform {
   /// Creates the implementation on [bus], the system bus by default.
   FlutterBleCentralLinux({DBusClient? bus}) : _bus = bus;
@@ -131,8 +132,6 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         result = null;
       case 'requestMtu':
         result = await _peripheral(address()).mtu();
-      case 'readRssi':
-        result = _peripheral(address()).device.rssi;
       case 'createBond':
         await _createBond(address());
         result = null;
@@ -169,9 +168,12 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
     try {
       final client = await _client0();
       final current = _adapter;
-      if (current != null && client.adapters.contains(current)) return current;
       final adapters = client.adapters;
       if (adapters.isEmpty) return null;
+      // Each call wraps the adapter anew, so they compare by address.
+      for (final adapter in adapters) {
+        if (adapter.address == current?.address) return _adapter = adapter;
+      }
       return _adapter =
           adapters.firstWhere((a) => a.powered, orElse: () => adapters.first);
     } on Object {
@@ -404,15 +406,18 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       return;
     }
     _publish('bond_state', {'address': address, 'bondState': _bondBonding});
-    try {
-      await device.pair();
-    } on Object {
-      // Refused, or a ceremony needing input no agent answered.
-    }
-    _publish('bond_state', {
-      'address': address,
-      'bondState': device.paired ? _bondBonded : _bondNone,
-    });
+    // Pairing may wait on the user, so the outcome only goes to the stream.
+    unawaited(() async {
+      try {
+        await device.pair();
+      } on Object {
+        // Refused, or a ceremony needing input no agent answered.
+      }
+      _publish('bond_state', {
+        'address': address,
+        'bondState': device.paired ? _bondBonded : _bondNone,
+      });
+    }());
   }
 
   DBusClient get _busOrThrow => _bus!;
@@ -587,7 +592,20 @@ class _Peripheral {
     return services;
   }
 
-  Future<int> mtu() async => _mtu;
+  Future<int> mtu() async {
+    var mtu = 23;
+    for (final service in device.gattServices) {
+      for (final characteristic in service.characteristics) {
+        final value = characteristic.mtu;
+        if (value != null && value > mtu) mtu = value;
+      }
+    }
+    if (mtu != _mtu) {
+      _mtu = mtu;
+      _owner._publish('mtu_changed', {'address': _address, 'mtu': mtu});
+    }
+    return mtu;
+  }
 
   DBusRemoteObject _object(_Key key) {
     final path = _paths[key];

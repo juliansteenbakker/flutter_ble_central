@@ -148,8 +148,11 @@ void main() {
   test('pairs and forgets a peripheral', () async {
     await connected();
     final bonds = ble.onBondStateChanged.map((e) => e.state).take(3).toList();
+    final bonded =
+        ble.onBondStateChanged.firstWhere((e) => e.state == BondState.bonded);
 
     await ble.createBond(_address);
+    await bonded;
     expect(await ble.getBondState(_address), BondState.bonded);
     await ble.removeBond(_address);
 
@@ -158,14 +161,16 @@ void main() {
 
   test('refuses what BlueZ does not offer', () async {
     await connected();
+    final unsupported = throwsA(
+      isA<PlatformException>().having((e) => e.code, 'code', 'unsupported'),
+    );
     await expectLater(
       ble.requestConnectionPriority(
         address: _address,
         priority: ConnectionPriority.high,
       ),
-      throwsA(
-        isA<PlatformException>().having((e) => e.code, 'code', 'unsupported'),
-      ),
+      unsupported,
     );
+    await expectLater(ble.readRssi(_address), unsupported);
   });
 }
