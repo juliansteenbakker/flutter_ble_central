@@ -145,23 +145,18 @@ class BleCentralWebPlatform extends BleCentralPlatform {
     ];
     final namePrefix = args['namePrefix'] as String?;
     final acceptAll = args['acceptAllDevices'] as bool? ?? false;
+    final usable = {...services, ...optional}.map((s) => s.toJS).toList().toJS;
+    // A device matches when it passes any one filter, but all of a filter.
     final options = acceptAll
-        ? RequestDeviceOptions(
-            acceptAllDevices: true,
-            optionalServices:
-                [...services, ...optional].map((s) => s.toJS).toList().toJS,
-          )
+        ? RequestDeviceOptions(acceptAllDevices: true, optionalServices: usable)
         : RequestDeviceOptions(
             filters: [
-              if (services.isNotEmpty)
-                BluetoothLEScanFilter(
-                  services: services.map((s) => s.toJS).toList().toJS,
-                  namePrefix: namePrefix,
-                ),
-              if (services.isEmpty && namePrefix != null)
+              for (final service in services)
+                BluetoothLEScanFilter(services: [service.toJS].toJS),
+              if (namePrefix != null)
                 BluetoothLEScanFilter(namePrefix: namePrefix),
             ].toJS,
-            optionalServices: optional.map((s) => s.toJS).toList().toJS,
+            optionalServices: usable,
           );
 
     final BluetoothDevice picked;

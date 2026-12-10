@@ -58,11 +58,34 @@ void main() {
       optionOf<JSArray<JSString>>(options, 'optionalServices')!
           .toDart
           .map((s) => s.toDart),
-      ['0000180a-0000-1000-8000-00805f9b34fb'],
+      [echoService, '0000180a-0000-1000-8000-00805f9b34fb'],
     );
 
     bluetooth.picks = false;
     expect(await ble.requestDevice(services: ['ffe0']), isNull);
+  });
+
+  test('lists devices with any of the services or the name prefix', () async {
+    await ble.requestDevice(services: ['ffe0', '180d'], namePrefix: 'Ec');
+
+    final filters =
+        optionOf<JSArray<JSObject>>(bluetooth.lastOptions!, 'filters')!.toDart;
+    expect(filters, hasLength(3));
+    expect(
+      [
+        for (final filter in filters.take(2))
+          optionOf<JSArray<JSString>>(filter, 'services')!
+              .toDart
+              .map((s) => s.toDart)
+              .toList(),
+      ],
+      [
+        [echoService],
+        ['0000180d-0000-1000-8000-00805f9b34fb'],
+      ],
+    );
+    expect(optionOf<JSString>(filters.last, 'namePrefix')?.toDart, 'Ec');
+    expect(optionOf<JSAny?>(filters.last, 'services'), isNull);
   });
 
   test('discovers, reads, writes and delivers every notification', () async {
