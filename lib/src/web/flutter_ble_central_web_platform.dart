@@ -278,6 +278,8 @@ class _Device {
       if (_isNotFound(e)) return [];
       throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
     }
+    // Notifications stay started, so their listeners move to the new objects.
+    final listening = Map.of(_listeners);
     _clear();
     final result = <Object?>[];
     for (final service in services) {
@@ -327,6 +329,12 @@ class _Device {
         'isPrimary': service.isPrimary,
         'characteristics': characteristics,
       });
+    }
+    for (final MapEntry(:key, value: listener) in listening.entries) {
+      final characteristic = _characteristics[key];
+      if (characteristic == null) continue;
+      characteristic.addEventListener('characteristicvaluechanged', listener);
+      _listeners[key] = listener;
     }
     return result;
   }
@@ -403,7 +411,7 @@ class _Device {
       }
       if (!_listeners.containsKey(plain)) {
         final listener = ((Event _) {
-          final value = characteristic.value;
+          final value = _characteristics[plain]?.value;
           if (value == null) return;
           _owner._publish('characteristic_value', {
             'address': address,
