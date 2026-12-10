@@ -156,6 +156,55 @@ void main() {
     expect(await bonds, [BondState.bonding, BondState.bonded, BondState.none]);
   });
 
+  test('reports failures with the code of the call', () async {
+    Matcher fails(String code) => throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', code),
+        );
+
+    await expectLater(
+      ble.discoverServices(_address),
+      fails('SERVICE_DISCOVERY_ERROR'),
+    );
+    await expectLater(
+      ble.readCharacteristic(
+        address: _address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+      ),
+      fails('READ_ERROR'),
+    );
+
+    await connected();
+    await expectLater(
+      ble.readDescriptor(
+        address: _address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        descriptorUuid: '2901',
+      ),
+      fails('READ_DESCRIPTOR_ERROR'),
+    );
+    await expectLater(
+      ble.writeDescriptor(
+        address: _address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        descriptorUuid: '2901',
+        value: Uint8List(1),
+      ),
+      fails('WRITE_DESCRIPTOR_ERROR'),
+    );
+    await expectLater(
+      ble.setCharacteristicNotification(
+        address: _address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        enable: true,
+      ),
+      fails('NOTIFICATION_ERROR'),
+    );
+  });
+
   test('refuses what BlueZ does not offer', () async {
     await connected();
     await expectLater(
