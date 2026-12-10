@@ -189,10 +189,13 @@ class FlutterBleCentral {
     return _scanResult!;
   }
 
-  /// Returns Stream of MTU updates.
+  /// Returns Stream of scan failures, as Android `SCAN_FAILED_*` codes.
+  ///
+  /// On Windows a scan the radio ends by itself, because Bluetooth turned off
+  /// for example, is reported as `SCAN_FAILED_INTERNAL_ERROR` (3).
   Stream<int>? get onScanError {
     _syncStreams();
-    if (!hostIsAndroid) return null;
+    if (!hostIsAndroid && !hostIsWindows) return null;
     _scanResultTransformer ??= StreamTransformer.fromHandlers(
       handleData: handleData,
     );
