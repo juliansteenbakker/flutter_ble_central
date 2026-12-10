@@ -24,6 +24,17 @@ class FakeWebBluetooth {
   /// The options of the last picker.
   JSObject? lastOptions;
 
+  bool _available = true;
+  final _Listeners _listeners = _Listeners();
+
+  /// Whether the adapter is on; setting it tells the page.
+  bool get available => _available;
+
+  set available(bool value) {
+    _available = value;
+    _listeners.dispatch('availabilitychanged');
+  }
+
   late final FakeDevice device = FakeDevice._();
 
   /// The JS object to pass as `bluetooth`.
@@ -37,10 +48,22 @@ class _Bluetooth {
 
   final FakeWebBluetooth _fake;
 
-  JSPromise<JSBoolean> getAvailability() => Future.value(true.toJS).toJS;
+  JSPromise<JSBoolean> getAvailability() =>
+      Future.value(_fake._available.toJS).toJS;
+
+  void addEventListener(String type, JSFunction listener) =>
+      _fake._listeners.add(type, listener);
+
+  void removeEventListener(String type, JSFunction listener) =>
+      _fake._listeners.remove(type, listener);
 
   JSPromise<JSObject> requestDevice(JSObject options) {
     _fake.lastOptions = options;
+    if (!_fake._available) {
+      return _reject(
+        DOMException('Bluetooth adapter not available.', 'NotFoundError'),
+      );
+    }
     if (!_fake.picks) {
       return _reject(
         DOMException(

@@ -26,8 +26,12 @@ class BleCentralWebPlatform extends BleCentralPlatform {
   /// default.
   BleCentralWebPlatform({Bluetooth? bluetooth})
       : _bluetooth = bluetooth ?? navigatorBluetooth {
-    // The browser reports no changes, so a new listener is told once.
+    // A new listener is told the state; later changes follow as they happen.
     _controller('ble_state_changed').onListen = _publishState;
+    _bluetooth?.addEventListener(
+      'availabilitychanged',
+      ((Event _) => _publishState()).toJS,
+    );
   }
 
   final Bluetooth? _bluetooth;
@@ -168,8 +172,11 @@ class BleCentralWebPlatform extends BleCentralPlatform {
     try {
       picked = await _api.requestDevice(options).toDart;
     } on Object catch (e) {
-      // NotFoundError: the user closed the picker without choosing.
-      if (_isNotFound(e)) return null;
+      // NotFoundError: the user closed the picker without choosing, or the
+      // browser could not show it because Bluetooth is off.
+      if (_isNotFound(e) && !_mentionsAdapter(e) && await _available()) {
+        return null;
+      }
       throw PlatformException(code: 'REQUEST_DEVICE_ERROR', message: '$e');
     }
     final device = _devices[picked.id] ??= _Device(this, picked);
@@ -474,4 +481,12 @@ bool _isNotFound(Object error) {
   final value = error as JSAny?;
   return value.isA<DOMException>() &&
       (value! as DOMException).name == 'NotFoundError';
+}
+
+/// Whether [error] blames the Bluetooth adapter, as Chrome's "Bluetooth
+/// adapter not available." does.
+bool _mentionsAdapter(Object error) {
+  final value = error as JSAny?;
+  return value.isA<DOMException>() &&
+      (value! as DOMException).message.toLowerCase().contains('adapter');
 }

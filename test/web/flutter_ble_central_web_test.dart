@@ -65,6 +65,36 @@ void main() {
     expect(await ble.requestDevice(services: ['ffe0']), isNull);
   });
 
+  test('reports Bluetooth turning off and on', () async {
+    final states = <CentralState>[];
+    final subscription = ble.onCentralStateChanged.listen(states.add);
+    await pumpEventQueue();
+
+    bluetooth.available = false;
+    await pumpEventQueue();
+    bluetooth.available = true;
+    await pumpEventQueue();
+
+    expect(states, [
+      CentralState.idle,
+      CentralState.poweredOff,
+      CentralState.idle,
+    ]);
+    await subscription.cancel();
+  });
+
+  test('refuses to pick with Bluetooth off', () async {
+    bluetooth.available = false;
+
+    await expectLater(
+      ble.requestDevice(services: ['ffe0']),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'REQUEST_DEVICE_ERROR'),
+      ),
+    );
+  });
+
   test('discovers, reads, writes and delivers every notification', () async {
     final address = await pickAndConnect();
 

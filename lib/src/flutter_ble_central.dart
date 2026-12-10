@@ -280,7 +280,9 @@ class FlutterBleCentral {
   /// Shows the browser's device picker and returns the device the user
   /// picked, or null when the picker was closed. Web only, where pages cannot
   /// scan; other platforms throw a [PlatformException] with code
-  /// `unsupported`. It needs a user gesture, such as a button press.
+  /// `unsupported`. It needs a user gesture, such as a button press. With
+  /// Bluetooth off it throws a [PlatformException] with code
+  /// `REQUEST_DEVICE_ERROR`.
   ///
   /// The picker lists devices advertising one of [services], or whose name
   /// starts with [namePrefix], or every device with [acceptAllDevices]. Only
