@@ -683,8 +683,14 @@ class _Peripheral {
         replySignature: DBusSignature(''),
       );
     } on Object catch (e) {
-      await subscription.cancel();
-      throw PlatformException(code: 'NOTIFICATION_ERROR', message: '$e');
+      // BlueZ keeps a subscription across a dropped link and renews it on
+      // reconnect; until it has, it answers InProgress.
+      final subscribed = e is DBusMethodResponseException &&
+          e.errorName == 'org.bluez.Error.InProgress';
+      if (!subscribed) {
+        await subscription.cancel();
+        throw PlatformException(code: 'NOTIFICATION_ERROR', message: '$e');
+      }
     }
     _notifications[key] = subscription;
   }

@@ -149,6 +149,10 @@ class _Device extends DBusObject {
   bool _paired = false;
   final List<DBusObject> _gatt = [];
 
+  /// The clients subscribed to [echoCharacteristic]. BlueZ keeps them across
+  /// a dropped link and subscribes them again on reconnect.
+  final Set<String> _subscribers = {};
+
   @override
   Map<String, Map<String, DBusValue>> get interfacesAndProperties => {
         _deviceInterface: {
@@ -206,7 +210,7 @@ class _Device extends DBusObject {
         'Primary': const DBusBoolean(true),
       },
     );
-    final characteristic = _Echo(service.path);
+    final characteristic = _Echo(service.path, _subscribers);
     final descriptor = _GattObject(
       DBusObjectPath('${characteristic.path.value}/desc0013'),
       _descriptorInterface,
@@ -282,12 +286,13 @@ class _GattObject extends DBusObject {
 }
 
 class _Echo extends DBusObject {
-  _Echo(DBusObjectPath service)
+  _Echo(DBusObjectPath service, this._subscribers)
       : _service = service,
         super(DBusObjectPath('${service.value}/char0011'));
 
   final DBusObjectPath _service;
-  bool _notifying = false;
+  final Set<String> _subscribers;
+  bool get _notifying => _subscribers.isNotEmpty;
   List<int> _value = const [0];
 
   @override
@@ -329,10 +334,13 @@ class _Echo extends DBusObject {
         }
         return DBusMethodSuccessResponse();
       case 'StartNotify':
-        _notifying = true;
+        // What BlueZ answers while it is still subscribing a client again.
+        if (!_subscribers.add(call.sender!)) {
+          return DBusMethodErrorResponse('org.bluez.Error.InProgress');
+        }
         return DBusMethodSuccessResponse();
       case 'StopNotify':
-        _notifying = false;
+        _subscribers.remove(call.sender);
         return DBusMethodSuccessResponse();
       default:
         return DBusMethodErrorResponse.unknownMethod();

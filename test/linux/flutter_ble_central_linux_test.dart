@@ -136,6 +136,36 @@ void main() {
     );
   });
 
+  test('subscribes again after the link drops', () async {
+    Future<void> subscribe() async {
+      await ble.discoverServices(_address);
+      await ble.setCharacteristicNotification(
+        address: _address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        enable: true,
+      );
+    }
+
+    await connected();
+    await subscribe();
+    final dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    await dropped;
+
+    await connected();
+    await subscribe();
+    final value = ble.onCharacteristicValueChanged.first;
+    await ble.writeCharacteristic(
+      address: _address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      value: Uint8List.fromList([5]),
+      withoutResponse: true,
+    );
+    expect((await value.timeout(const Duration(seconds: 5))).value, [5]);
+  });
+
   test('reports a link the peripheral drops', () async {
     await connected();
     final dropped = ble.onConnectionStateChanged.first;
