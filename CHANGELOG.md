@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.0](https://github.com/juliansteenbakker/flutter_ble_central/compare/v1.1.1...v1.2.0) (2026-12-09)
+
+
+### Features
+
+* add Linux support over BlueZ ([#160](https://github.com/juliansteenbakker/flutter_ble_central/issues/160)) ([1b38736](https://github.com/juliansteenbakker/flutter_ble_central/commit/1b387364433cb6d0ae4c7bf1f51b7613ab72f611))
+* add web support over Web Bluetooth ([#161](https://github.com/juliansteenbakker/flutter_ble_central/issues/161)) ([05e940d](https://github.com/juliansteenbakker/flutter_ble_central/commit/05e940d2b93ca37b56ec258c2cb20b8f48f87679))
+* complete bonding, connection priority and MTU support on Windows ([#158](https://github.com/juliansteenbakker/flutter_ble_central/issues/158)) ([66f1f1f](https://github.com/juliansteenbakker/flutter_ble_central/commit/66f1f1ffffbc4d17930ef0118f743fe0d80df388))
+
+
+### Bug Fixes
+
+* **android:** recover the scan after Bluetooth or Android stops it ([#157](https://github.com/juliansteenbakker/flutter_ble_central/issues/157)) ([2643401](https://github.com/juliansteenbakker/flutter_ble_central/commit/264340184a3d51b37cb3a19cb737e7bbd821eb01))
+
 ## [1.1.1](https://github.com/juliansteenbakker/flutter_ble_central/compare/v1.1.0...v1.1.1) (2026-11-03)
 
 

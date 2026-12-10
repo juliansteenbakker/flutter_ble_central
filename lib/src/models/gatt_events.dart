@@ -94,3 +94,26 @@ class BondStateChange {
   @override
   String toString() => 'BondStateChange($address, ${state.name})';
 }
+
+/// The MTU of a connection changed.
+class MtuChange {
+  /// Creates an MTU change.
+  const MtuChange({required this.address, required this.mtu});
+
+  /// Reads the change out of the map the platform sends.
+  factory MtuChange.fromPlatform(Map<Object?, Object?> event) {
+    return MtuChange(
+      address: event['address']! as String,
+      mtu: event['mtu']! as int,
+    );
+  }
+
+  /// The peripheral the connection is with.
+  final String address;
+
+  /// The new MTU, in bytes.
+  final int mtu;
+
+  @override
+  String toString() => 'MtuChange($address, $mtu)';
+}

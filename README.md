@@ -16,6 +16,8 @@ as `ScanResult`s. For the other direction, see
 | iOS | 13.0 | Scan settings are ignored by CoreBluetooth | yes, with the [differences below](#connecting) |
 | macOS | 10.15 | Scan settings are ignored by CoreBluetooth | yes, with the [differences below](#connecting) |
 | Windows | Windows 10 | Scan settings are ignored | yes, with the [differences below](#connecting) |
+| Linux | BlueZ 5.50 | Scan settings are ignored | yes, with the [differences below](#connecting) |
+| Web | Chrome and Edge | No; the user picks devices with `requestDevice` | yes, with the [differences below](#connecting) |
 
 ## Installation
 
@@ -97,6 +99,17 @@ scanning for as long as the app runs.
 
 No manifest changes are needed.
 
+### Web
+
+Web Bluetooth needs a secure context (HTTPS or `localhost`) and a browser that has it,
+which today means Chromium-based ones; Firefox and Safari do not.
+
+### Linux
+
+The plugin talks to BlueZ, which has to be running as `bluetoothd`, over the system
+D-Bus. Desktop sessions may use it as they are; a Snap needs the `bluetooth-control`
+interface connected.
+
 ## Usage
 
 ### Getting started
@@ -128,7 +141,7 @@ switch (state) {
   case CentralBluetoothState.ready:
     break;
   case CentralBluetoothState.turnedOff:
-    await ble.enableBluetooth();       // Android and Windows only
+    await ble.enableBluetooth();       // Android, Windows and Linux only
   case CentralBluetoothState.permanentlyDenied:
     await ble.openAppSettings();
   default:
@@ -279,11 +292,18 @@ Windows differs in a few places, because WinRT does not expose the same controls
 - `connect` ignores its `timeout`. There is no attempt to give up on: the radio
   is asked to hold the link open and keeps trying until `disconnect`. Android and
   Apple both stop after `timeout` seconds.
-- `requestMtu` reports the MTU the connection already negotiated; the size asked
-  for is ignored, since Windows negotiates it itself.
-- `readRssi`, `readPhy`, `setPreferredPhy`, `requestConnectionPriority`,
-  `getBondState` and the reliable write trio throw a `PlatformException` with code
-  `unsupported`. None of them has a WinRT equivalent.
+- `requestMtu` reports the MTU the connection negotiated; the size asked for is
+  ignored, since Windows negotiates it itself. Right after connecting it waits up
+  to a second for that negotiation, so it does not report the default of 23.
+  `onMtuChanged` reports the negotiation whenever it lands.
+- `requestConnectionPriority` needs Windows 11, and throws `unsupported` on
+  Windows 10. The parameters stay in effect until the next request or until the
+  connection closes.
+- `getBondState` reports `bonded` or `none`; Windows has no state for a pairing
+  in progress.
+- `readRssi`, `readPhy`, `setPreferredPhy` and the reliable write trio throw a
+  `PlatformException` with code `unsupported`. None of them has a WinRT
+  equivalent.
 - `createBond` accepts only the pairing ceremony that needs no passkey, which
   covers most peripherals. One that asks for a passkey or a numeric comparison is
   refused, and the refusal arrives on `onBondStateChanged` as `none`.
@@ -300,8 +320,40 @@ Apple differs too, because Core Bluetooth hides more of the link:
 - Core Bluetooth has no pairing API at all, so `createBond`, `removeBond` and
   `getBondState` throw `unsupported` and `onBondStateChanged` never emits. Pairing
   happens on its own when a peripheral asks for it.
+- `onMtuChanged` never emits, since Core Bluetooth does not report a change.
 - `readPhy`, `setPreferredPhy`, `requestConnectionPriority` and the reliable write
   trio throw `unsupported`. `readRssi` does work, unlike on Windows.
+
+Linux talks to BlueZ over D-Bus, which also limits what an app can choose:
+
+- `connect` waits until the link is up, and finds a peripheral BlueZ has not seen
+  yet by scanning for it for up to `timeout` seconds.
+- `discoverServices` has to run before a read, a write or a subscription, the same
+  as on Windows.
+- `requestMtu` reports the MTU BlueZ negotiated (BlueZ 5.62 and later; 23 before
+  that). `onMtuChanged` reports it after `discoverServices`.
+- `readRssi` reports the strength of the last advertisement seen.
+- `createBond` pairs through the agent BlueZ already has, which in a desktop session
+  asks the user if the peripheral needs a passkey. `removeBond` forgets the
+  peripheral, which BlueZ only does together with its bond.
+- `requestConnectionPriority`, `readPhy`, `setPreferredPhy`, the reliable write trio
+  and the settings shortcuts throw `unsupported`.
+
+The web goes through Web Bluetooth, where the browser decides what a page may do:
+
+- Pages cannot scan, so `start` throws `unsupported`. Call `requestDevice` from a
+  user gesture instead; the browser shows its picker, and the device the user picks
+  has an id the browser keeps for this site as its address.
+- Only the services passed to `requestDevice`, as `services` or `optionalServices`,
+  show up in `discoverServices`.
+- `requestMtu` reports 23, since Web Bluetooth does not expose the MTU.
+- Pairing, `readRssi`, `requestConnectionPriority`, PHY, reliable write and the
+  settings shortcuts throw `unsupported`.
+
+```dart
+final device = await ble.requestDevice(services: [serviceUuid]);
+if (device != null) await ble.connect(address: device.address);
+```
 
 ### Pairing, PHY and reliable write
 
@@ -376,26 +428,27 @@ currently held.
 | `onCentralStateChanged` | `CentralState` | all |
 | `onConnectionStateChanged` | `ConnectionStateChange` | all |
 | `onCharacteristicValueChanged` | `CharacteristicValue` | all |
-| `onBondStateChanged` | `BondStateChange` | Android and Windows |
+| `onBondStateChanged` | `BondStateChange` | Android, Windows and Linux |
 
 ## API
 
 | Member | Returns | Description |
 | --- | --- | --- |
 | `start({scanSettings})` | `CentralBluetoothState` | Starts scanning |
+| `requestDevice({services, optionalServices, namePrefix, acceptAllDevices})` | `BluetoothDevice?` | Shows the browser's device picker (web only) |
 | `stop()` | `CentralBluetoothState` | Stops scanning |
 | `isSupported` | `bool` | Whether BLE is available on this device |
 | `isBluetoothOn` | `bool` | Whether the adapter is powered on |
 | `hasPermission()` | `CentralBluetoothState` | Current permission and adapter state |
 | `requestPermission()` | `CentralBluetoothState` | Prompts for the required permissions |
-| `enableBluetooth({askUser})` | `bool` | Turns the adapter on (Android and Windows) |
+| `enableBluetooth({askUser})` | `bool` | Turns the adapter on (Android, Windows and Linux) |
 | `openBluetoothSettings()` | `void` | Opens the system Bluetooth settings |
 | `openAppSettings()` | `void` | Opens this app's settings page |
 | `enableTimingStats` | `bool` field | Logs native timing information per scan result |
 
 Connection members. Android serves all of them. Windows serves everything down to
-`removeBond`, and Apple everything down to `readRssi`; both throw `unsupported`
-for the rest:
+`removeBond` plus `getBondState` and, on Windows 11, `requestConnectionPriority`, and Apple
+everything down to `readRssi`; both throw `unsupported` for the rest:
 
 | Member | Returns | Description |
 | --- | --- | --- |

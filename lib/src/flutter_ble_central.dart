@@ -5,11 +5,13 @@
  */
 
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_ble_central/src/core/ble_central_platform.dart';
+import 'package:flutter_ble_central/src/core/host.dart';
+import 'package:flutter_ble_central/src/models/bluetooth_device.dart';
 import 'package:flutter_ble_central/src/models/enums/bond_state.dart';
 import 'package:flutter_ble_central/src/models/enums/central_bluetooth_state.dart';
 import 'package:flutter_ble_central/src/models/enums/central_state.dart';
@@ -45,40 +47,24 @@ class FlutterBleCentral {
   /// Default is `false`.
   bool enableTimingStats = false;
 
-  /// Method Channel used to communicate state with
-  final MethodChannel _methodChannel = const MethodChannel(
-    'dev.steenbakker.flutter_ble_central/method',
-  );
+  BleCentralPlatform get _platform => BleCentralPlatform.instance;
 
-  /// Event Channel for Scan Result
-  final EventChannel _scanResultEventChannel = const EventChannel(
-    'dev.steenbakker.flutter_ble_central/scan_result',
-  );
+  /// Drops the streams made from a platform that has since been replaced.
+  void _syncStreams() {
+    final platform = BleCentralPlatform.instance;
+    if (!identical(platform, _streamsFrom)) {
+      _streamsFrom = platform;
+      _scanResult = null;
+      _scanError = null;
+      _centralState = null;
+      _connectionState = null;
+      _characteristicValue = null;
+      _bondState = null;
+      _mtu = null;
+    }
+  }
 
-  /// Event Channel for Scan Error
-  final EventChannel _scanErrorEventChannel = const EventChannel(
-    'dev.steenbakker.flutter_ble_central/scan_error',
-  );
-
-  /// Event Channel used to changed state
-  final EventChannel _stateChangedEventChannel = const EventChannel(
-    'dev.steenbakker.flutter_ble_central/ble_state_changed',
-  );
-
-  /// Event Channel for Connection State
-  final EventChannel _connectionStateEventChannel = const EventChannel(
-    'dev.steenbakker.flutter_ble_central/connection_state',
-  );
-
-  /// Event Channel for Characteristic Notifications
-  final EventChannel _characteristicValueEventChannel = const EventChannel(
-    'dev.steenbakker.flutter_ble_central/characteristic_value',
-  );
-
-  /// Event Channel used to receive pairing state changes
-  final EventChannel _bondStateEventChannel = const EventChannel(
-    'dev.steenbakker.flutter_ble_central/bond_state',
-  );
+  BleCentralPlatform? _streamsFrom;
 
   Stream<ScanResult>? _scanResult;
   StreamTransformer<dynamic, ScanResult>? _scanResultTransformer;
@@ -88,6 +74,7 @@ class FlutterBleCentral {
   Stream<ConnectionStateChange>? _connectionState;
   Stream<CharacteristicValue>? _characteristicValue;
   Stream<BondStateChange>? _bondState;
+  Stream<MtuChange>? _mtu;
 
   /// Start scanning. Takes [ScanSettings] as an input.
   ///
@@ -97,6 +84,11 @@ class FlutterBleCentral {
   /// background: without it Core Bluetooth reports nothing there, whatever the
   /// `bluetooth-central` background mode says. On Windows the match is made in
   /// the plugin rather than by the radio.
+  ///
+  /// On Android a running scan is stopped before the new one starts, and a
+  /// start Android would ignore, the sixth within 30 seconds, throws a
+  /// [PlatformException] with code `scanThrottled` whose details are the
+  /// milliseconds to wait.
   Future<CentralBluetoothState> start({
     ScanSettings? scanSettings,
     List<String>? serviceUuids,
@@ -111,9 +103,9 @@ class FlutterBleCentral {
       settings['serviceUuids'] = serviceUuids;
     }
 
-    if (Platform.isWindows) {
+    if (hostIsWindows) {
       try {
-        await _methodChannel.invokeMethod('start', settings);
+        await _platform.invokeMethod('start', settings);
       } on PlatformException catch (e) {
         if (e.code == 'unsupported') return CentralBluetoothState.unsupported;
         debugPrint('$tag platform exception: $e');
@@ -121,7 +113,7 @@ class FlutterBleCentral {
       }
       return CentralBluetoothState.ready;
     }
-    final response = await _methodChannel.invokeMethod<int>('start', settings);
+    final response = await _platform.invokeMethod<int>('start', settings);
     return response == null
         ? CentralBluetoothState.unknown
         : CentralBluetoothState.values[response];
@@ -129,11 +121,11 @@ class FlutterBleCentral {
 
   /// Stop advertising
   Future<CentralBluetoothState> stop() async {
-    if (Platform.isWindows) {
-      await _methodChannel.invokeMethod<bool>('stop');
+    if (hostIsWindows) {
+      await _platform.invokeMethod<bool>('stop');
       return CentralBluetoothState.ready;
     }
-    final response = await _methodChannel.invokeMethod<int>('stop');
+    final response = await _platform.invokeMethod<int>('stop');
     return response == null
         ? CentralBluetoothState.unknown
         : CentralBluetoothState.values[response];
@@ -141,15 +133,15 @@ class FlutterBleCentral {
 
   /// Returns `true` if advertising over BLE is supported
   Future<bool> get isSupported async =>
-      await _methodChannel.invokeMethod<bool>('isSupported') ?? false;
+      await _platform.invokeMethod<bool>('isSupported') ?? false;
 
   /// Returns `true` if Bluetooth is powered on
   Future<bool> get isBluetoothOn async =>
-      await _methodChannel.invokeMethod<bool>('isBluetoothOn') ?? false;
+      await _platform.invokeMethod<bool>('isBluetoothOn') ?? false;
 
   /// Enable Bluetooth
   Future<bool> enableBluetooth({bool askUser = true}) async {
-    return await _methodChannel.invokeMethod<bool>(
+    return await _platform.invokeMethod<bool>(
           'enableBluetooth',
           askUser,
         ) ??
@@ -158,7 +150,7 @@ class FlutterBleCentral {
 
   /// Request Bluetooth permissions
   Future<CentralBluetoothState> requestPermission() async {
-    final response = await _methodChannel.invokeMethod<int>(
+    final response = await _platform.invokeMethod<int>(
       'requestPermission',
     );
     return response == null
@@ -168,7 +160,7 @@ class FlutterBleCentral {
 
   /// Check if Bluetooth permissions are granted
   Future<CentralBluetoothState> hasPermission() async {
-    final response = await _methodChannel.invokeMethod<int>('hasPermission');
+    final response = await _platform.invokeMethod<int>('hasPermission');
     return response == null
         ? CentralBluetoothState.unknown
         : CentralBluetoothState.values[response];
@@ -176,20 +168,21 @@ class FlutterBleCentral {
 
   /// Open Bluetooth settings
   Future<void> openBluetoothSettings() async {
-    await _methodChannel.invokeMethod('openBluetoothSettings');
+    await _platform.invokeMethod('openBluetoothSettings');
   }
 
   /// Open app settings
   Future<void> openAppSettings() async {
-    await _methodChannel.invokeMethod('openAppSettings');
+    await _platform.invokeMethod('openAppSettings');
   }
 
   /// Returns Stream of MTU updates.
   Stream<ScanResult> get onScanResult {
+    _syncStreams();
     _scanResultTransformer ??= StreamTransformer.fromHandlers(
       handleData: handleData,
     );
-    _scanResult ??= _scanResultEventChannel.receiveBroadcastStream().transform(
+    _scanResult ??= _platform.events('scan_result').transform(
           _scanResultTransformer!,
         );
 
@@ -198,11 +191,12 @@ class FlutterBleCentral {
 
   /// Returns Stream of MTU updates.
   Stream<int>? get onScanError {
-    if (!Platform.isAndroid) return null;
+    _syncStreams();
+    if (!hostIsAndroid) return null;
     _scanResultTransformer ??= StreamTransformer.fromHandlers(
       handleData: handleData,
     );
-    return _scanError ??= _scanErrorEventChannel.receiveBroadcastStream().map(
+    return _scanError ??= _platform.events('scan_error').map(
           (dynamic event) => event as int,
         );
   }
@@ -212,7 +206,8 @@ class FlutterBleCentral {
   /// After listening to this Stream,
   /// you'll be notified about changes in peripheral state.
   Stream<CentralState> get onCentralStateChanged {
-    _centralState ??= _stateChangedEventChannel.receiveBroadcastStream().map(
+    _syncStreams();
+    _centralState ??= _platform.events('ble_state_changed').map(
           (dynamic event) => CentralState.values[event as int],
         );
     return _centralState!;
@@ -227,46 +222,96 @@ class FlutterBleCentral {
 
   /// Returns Stream of MTU updates.
   Stream<dynamic> get onRawScanResult {
-    return _scanResultEventChannel.receiveBroadcastStream();
+    return _platform.events('scan_result');
   }
 
   /// Returns Stream of connection state changes.
   ///
   /// The stream emits maps with 'address' and 'state' keys.
   Stream<ConnectionStateChange> get onConnectionStateChanged {
-    _connectionState ??=
-        _connectionStateEventChannel.receiveBroadcastStream().map(
-              (dynamic event) => ConnectionStateChange.fromPlatform(
-                event as Map<Object?, Object?>,
-              ),
-            );
+    _syncStreams();
+    _connectionState ??= _platform.events('connection_state').map(
+          (dynamic event) => ConnectionStateChange.fromPlatform(
+            event as Map<Object?, Object?>,
+          ),
+        );
     return _connectionState!;
   }
 
   /// Returns a Stream of pairing state changes.
   ///
   /// Emits whenever this device starts pairing with a peripheral, finishes, or
-  /// loses the pairing. Android and Windows; Core Bluetooth has no pairing API,
-  /// so nothing is ever published here on Apple.
+  /// loses the pairing. Android, Windows and Linux; Core Bluetooth has no
+  /// pairing API, so nothing is ever published here on Apple.
   Stream<BondStateChange> get onBondStateChanged {
-    _bondState ??= _bondStateEventChannel.receiveBroadcastStream().map(
+    _syncStreams();
+    _bondState ??= _platform.events('bond_state').map(
           (dynamic event) =>
               BondStateChange.fromPlatform(event as Map<Object?, Object?>),
         );
     return _bondState!;
   }
 
+  /// Emits whenever a connection's MTU changes, whether this app asked for it
+  /// with [requestMtu] or the platform negotiated it on its own, as Windows
+  /// does after connecting. Android, Windows and Linux; Core Bluetooth
+  /// reports no such change, so nothing is ever published here on Apple.
+  Stream<MtuChange> get onMtuChanged {
+    _syncStreams();
+    return _mtu ??= _platform.events('mtu_changed').map(
+          (dynamic event) =>
+              MtuChange.fromPlatform(event as Map<Object?, Object?>),
+        );
+  }
+
   /// Returns Stream of characteristic value notifications.
   ///
   /// The stream emits maps with characteristic data and values.
   Stream<CharacteristicValue> get onCharacteristicValueChanged {
-    _characteristicValue ??=
-        _characteristicValueEventChannel.receiveBroadcastStream().map(
-              (dynamic event) => CharacteristicValue.fromPlatform(
-                event as Map<Object?, Object?>,
-              ),
-            );
+    _syncStreams();
+    _characteristicValue ??= _platform.events('characteristic_value').map(
+          (dynamic event) => CharacteristicValue.fromPlatform(
+            event as Map<Object?, Object?>,
+          ),
+        );
     return _characteristicValue!;
+  }
+
+  /// Shows the browser's device picker and returns the device the user
+  /// picked, or null when the picker was closed. Web only, where pages cannot
+  /// scan; other platforms throw a [PlatformException] with code
+  /// `unsupported`. It needs a user gesture, such as a button press.
+  ///
+  /// The picker lists devices advertising one of [services], or whose name
+  /// starts with [namePrefix], or every device with [acceptAllDevices]. Only
+  /// [services] and [optionalServices] can be used once connected. The
+  /// returned address is an id the browser keeps for this site.
+  Future<BluetoothDevice?> requestDevice({
+    List<String> services = const [],
+    List<String> optionalServices = const [],
+    String? namePrefix,
+    bool acceptAllDevices = false,
+  }) async {
+    if (!kIsWeb) {
+      throw PlatformException(
+        code: 'unsupported',
+        message: 'requestDevice is only needed on the web; scan instead',
+      );
+    }
+    final picked = await _platform.invokeMethod<Map<Object?, Object?>>(
+      'requestDevice',
+      {
+        'services': services,
+        'optionalServices': optionalServices,
+        'namePrefix': namePrefix,
+        'acceptAllDevices': acceptAllDevices,
+      },
+    );
+    if (picked == null) return null;
+    return BluetoothDevice(
+      address: picked['address']! as String,
+      name: picked['name'] as String?,
+    );
   }
 
   // Connection Management
@@ -284,7 +329,7 @@ class FlutterBleCentral {
     bool autoConnect = false,
     int timeout = 15,
   }) async {
-    await _methodChannel.invokeMethod('connect', {
+    await _platform.invokeMethod('connect', {
       'address': address,
       'autoConnect': autoConnect,
       'timeout': timeout,
@@ -295,7 +340,7 @@ class FlutterBleCentral {
   ///
   /// [address] The device address to disconnect from
   Future<void> disconnect(String address) async {
-    await _methodChannel.invokeMethod('disconnect', {'address': address});
+    await _platform.invokeMethod('disconnect', {'address': address});
   }
 
   /// Get the current connection state of a device.
@@ -303,7 +348,7 @@ class FlutterBleCentral {
   /// [address] The device address
   /// Returns the [GattConnectionState] of the device
   Future<GattConnectionState> getConnectionState(String address) async {
-    final response = await _methodChannel.invokeMethod<int>(
+    final response = await _platform.invokeMethod<int>(
       'getConnectionState',
       {'address': address},
     );
@@ -319,7 +364,7 @@ class FlutterBleCentral {
   /// [address] The device address
   /// Returns a list of [GattService] discovered
   Future<List<GattService>> discoverServices(String address) async {
-    final response = await _methodChannel.invokeMethod<List<Object?>>(
+    final response = await _platform.invokeMethod<List<Object?>>(
       'discoverServices',
       {'address': address},
     );
@@ -346,7 +391,7 @@ class FlutterBleCentral {
     required String serviceUuid,
     required String characteristicUuid,
   }) async {
-    final response = await _methodChannel.invokeMethod<List<Object?>>(
+    final response = await _platform.invokeMethod<List<Object?>>(
       'readCharacteristic',
       {
         'address': address,
@@ -372,7 +417,7 @@ class FlutterBleCentral {
     required Uint8List value,
     bool withoutResponse = false,
   }) async {
-    await _methodChannel.invokeMethod('writeCharacteristic', {
+    await _platform.invokeMethod('writeCharacteristic', {
       'address': address,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
@@ -393,7 +438,7 @@ class FlutterBleCentral {
     required String characteristicUuid,
     required bool enable,
   }) async {
-    await _methodChannel.invokeMethod('setCharacteristicNotification', {
+    await _platform.invokeMethod('setCharacteristicNotification', {
       'address': address,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
@@ -416,7 +461,7 @@ class FlutterBleCentral {
     required String characteristicUuid,
     required String descriptorUuid,
   }) async {
-    final response = await _methodChannel.invokeMethod<List<Object?>>(
+    final response = await _platform.invokeMethod<List<Object?>>(
       'readDescriptor',
       {
         'address': address,
@@ -443,7 +488,7 @@ class FlutterBleCentral {
     required String descriptorUuid,
     required Uint8List value,
   }) async {
-    await _methodChannel.invokeMethod('writeDescriptor', {
+    await _platform.invokeMethod('writeDescriptor', {
       'address': address,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
@@ -459,12 +504,13 @@ class FlutterBleCentral {
   /// Returns the negotiated MTU size
   ///
   /// On Apple and Windows [mtu] is ignored: the radio negotiates the size
-  /// itself, and the one it settled on is what comes back.
+  /// itself, and the one it settled on is what comes back. Windows waits up to
+  /// a second for that negotiation after connecting.
   Future<int> requestMtu({
     required String address,
     required int mtu,
   }) async {
-    final response = await _methodChannel.invokeMethod<int>(
+    final response = await _platform.invokeMethod<int>(
       'requestMtu',
       {
         'address': address,
@@ -482,7 +528,7 @@ class FlutterBleCentral {
   /// [address] The device address
   /// Returns the RSSI value
   Future<int> readRssi(String address) async {
-    final response = await _methodChannel.invokeMethod<int>(
+    final response = await _platform.invokeMethod<int>(
       'readRssi',
       {'address': address},
     );
@@ -496,28 +542,31 @@ class FlutterBleCentral {
   /// Returns as soon as the request is in; the outcome arrives on
   /// [onBondStateChanged], since pairing usually needs the user to confirm it.
   ///
-  /// Android and Windows. Windows accepts only the ceremony that needs no
+  /// Android, Windows and Linux. Linux pairs through the agent BlueZ already
+  /// has. Windows accepts only the ceremony that needs no
   /// passkey; one that asks for anything else is refused, and the refusal
   /// arrives on [onBondStateChanged] as [BondState.none]. Apple throws a
   /// [PlatformException] with code `unsupported`; Core Bluetooth pairs on its
   /// own when a peripheral asks for it.
   Future<void> createBond(String address) async {
-    await _methodChannel.invokeMethod('createBond', {'address': address});
+    await _platform.invokeMethod('createBond', {'address': address});
   }
 
   /// Removes the pairing with a peripheral.
   ///
-  /// Android and Windows. On Android it uses a hidden platform API, so it may
-  /// fail on some devices. Apple throws a [PlatformException] with code
-  /// `unsupported`.
+  /// Android, Windows and Linux. On Android it uses a hidden platform API, so
+  /// it may fail on some devices. Linux forgets the peripheral with it. Apple
+  /// throws a [PlatformException] with code `unsupported`.
   Future<void> removeBond(String address) async {
-    await _methodChannel.invokeMethod('removeBond', {'address': address});
+    await _platform.invokeMethod('removeBond', {'address': address});
   }
 
-  /// Whether this device is paired with a peripheral. Android only; Apple and
-  /// Windows throw a [PlatformException] with code `unsupported`.
+  /// Whether this device is paired with a peripheral.
+  ///
+  /// Android and Windows; Windows never reports [BondState.bonding]. Apple
+  /// throws a [PlatformException] with code `unsupported`.
   Future<BondState> getBondState(String address) async {
-    final response = await _methodChannel.invokeMethod<int>(
+    final response = await _platform.invokeMethod<int>(
       'getBondState',
       {'address': address},
     );
@@ -529,13 +578,16 @@ class FlutterBleCentral {
   /// Asks for a connection interval suited to [priority].
   ///
   /// A shorter interval means lower latency and higher throughput at the cost
-  /// of power. The peripheral has the final say. Android only; Apple and
-  /// Windows throw a [PlatformException] with code `unsupported`.
+  /// of power. The peripheral has the final say.
+  ///
+  /// Android, and Windows 11 or later, where the request lasts until the next
+  /// one or until the connection closes. Apple and Windows 10 throw a
+  /// [PlatformException] with code `unsupported`.
   Future<void> requestConnectionPriority({
     required String address,
     required ConnectionPriority priority,
   }) async {
-    await _methodChannel.invokeMethod('requestConnectionPriority', {
+    await _platform.invokeMethod('requestConnectionPriority', {
       'address': address,
       'priority': priority.value,
     });
@@ -545,7 +597,7 @@ class FlutterBleCentral {
   ///
   /// Android 8.0 and above only.
   Future<({GattPhy tx, GattPhy rx})> readPhy(String address) async {
-    final response = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+    final response = await _platform.invokeMethod<Map<Object?, Object?>>(
       'readPhy',
       {'address': address},
     );
@@ -567,7 +619,7 @@ class FlutterBleCentral {
     required GattPhy rxPhy,
     PhyOption phyOption = PhyOption.noPreferred,
   }) async {
-    await _methodChannel.invokeMethod('setPreferredPhy', {
+    await _platform.invokeMethod('setPreferredPhy', {
       'address': address,
       'txPhy': txPhy.value,
       'rxPhy': rxPhy.value,
@@ -584,7 +636,7 @@ class FlutterBleCentral {
   /// them or [abortReliableWrite] drops them. Android only; Apple and Windows
   /// throw a [PlatformException] with code `unsupported`.
   Future<void> beginReliableWrite(String address) async {
-    await _methodChannel.invokeMethod(
+    await _platform.invokeMethod(
       'beginReliableWrite',
       {'address': address},
     );
@@ -593,7 +645,7 @@ class FlutterBleCentral {
   /// Commits the writes queued since [beginReliableWrite]. Android only; Apple
   /// and Windows throw a [PlatformException] with code `unsupported`.
   Future<void> executeReliableWrite(String address) async {
-    await _methodChannel.invokeMethod(
+    await _platform.invokeMethod(
       'executeReliableWrite',
       {'address': address},
     );
@@ -602,7 +654,7 @@ class FlutterBleCentral {
   /// Drops the writes queued since [beginReliableWrite]. Android only; Apple
   /// and Windows throw a [PlatformException] with code `unsupported`.
   Future<void> abortReliableWrite(String address) async {
-    await _methodChannel.invokeMethod(
+    await _platform.invokeMethod(
       'abortReliableWrite',
       {'address': address},
     );
@@ -612,7 +664,7 @@ class FlutterBleCentral {
   void handleData(dynamic data, EventSink<ScanResult> sink) {
     ScanResult? result;
 
-    if (Platform.isIOS || Platform.isMacOS || Platform.isWindows) {
+    if (hostIsApple || hostIsWindows) {
       final raw = Map<String, dynamic>.from(data as Map);
 
       // Safely extract manufacturer data
@@ -625,7 +677,7 @@ class FlutterBleCentral {
         manufacturerIdAndData = Uint8List.fromList(mData.cast<int>());
       }
 
-      if (Platform.isWindows) {
+      if (hostIsWindows) {
         final manufacturerId = raw['manufacturerId'] as int?;
         if (manufacturerId != null && manufacturerIdAndData != null) {
           final b = BytesBuilder();

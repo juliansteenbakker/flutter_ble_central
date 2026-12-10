@@ -204,6 +204,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v7
 
+      # Newer Windows runner images ship without unzip, which flutter-action
+      # needs whenever the Flutter cache misses.
+      - name: Install unzip
+        if: runner.os == 'Windows'
+        run: choco install unzip -y --no-progress
+
       - name: Set Up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -215,6 +221,11 @@ jobs:
 
       - name: Run Tests
         run: flutter test
+
+      # The web implementation's tests use JS interop, so they need a browser.
+      - name: Run Web Tests
+        if: matrix.os == 'ubuntu-latest'
+        run: flutter test --platform chrome test/web
 
   # The jobs below build the example app on every platform the plugin supports.
   # `flutter analyze` never compiles the Kotlin, Swift, or C++ sources, so these
@@ -317,6 +328,9 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v7
 
+      - name: Install unzip
+        run: choco install unzip -y --no-progress
+
       - name: Set Up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -330,3 +344,56 @@ jobs:
       - name: Build Example App
         working-directory: example
         run: flutter build windows --debug
+
+  build_linux:
+    name: Linux Build
+    needs: formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set Up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Linux Build Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+
+      - name: Install Example Dependencies
+        working-directory: example
+        run: flutter pub get
+
+      - name: Build Example App
+        working-directory: example
+        run: flutter build linux --debug
+
+  build_web:
+    name: Web Build
+    needs: formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Set Up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Example Dependencies
+        working-directory: example
+        run: flutter pub get
+
+      - name: Build Example App
+        working-directory: example
+        run: flutter build web

@@ -1,0 +1,141 @@
+@TestOn('browser')
+library;
+
+import 'dart:js_interop';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_ble_central/flutter_ble_central.dart';
+import 'package:flutter_ble_central/src/web/flutter_ble_central_web_platform.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'fake_web_bluetooth.dart';
+
+void main() {
+  late FakeWebBluetooth bluetooth;
+  final ble = FlutterBleCentral();
+
+  setUp(() {
+    bluetooth = FakeWebBluetooth();
+    BleCentralPlatform.instance =
+        BleCentralWebPlatform(bluetooth: bluetooth.js);
+  });
+
+  Future<String> pickAndConnect() async {
+    final device = await ble.requestDevice(services: ['ffe0']);
+    final states =
+        ble.onConnectionStateChanged.map((e) => e.state).take(2).toList();
+    await ble.connect(address: device!.address);
+    expect(
+      await states,
+      [GattConnectionState.connecting, GattConnectionState.connected],
+    );
+    await ble.discoverServices(device.address);
+    return device.address;
+  }
+
+  test('reports Web Bluetooth', () async {
+    expect(await ble.isSupported, isTrue);
+    expect(await ble.isBluetoothOn, isTrue);
+  });
+
+  test('picks a device by service, and none when the picker closes', () async {
+    final device = await ble.requestDevice(
+      services: ['ffe0'],
+      optionalServices: ['180a'],
+    );
+    expect(device?.address, 'device-1');
+    expect(device?.name, 'Echo');
+    final options = bluetooth.lastOptions!;
+    final filter =
+        optionOf<JSArray<JSObject>>(options, 'filters')!.toDart.single;
+    expect(
+      optionOf<JSArray<JSString>>(filter, 'services')!
+          .toDart
+          .map((s) => s.toDart),
+      [echoService],
+    );
+    expect(
+      optionOf<JSArray<JSString>>(options, 'optionalServices')!
+          .toDart
+          .map((s) => s.toDart),
+      ['0000180a-0000-1000-8000-00805f9b34fb'],
+    );
+
+    bluetooth.picks = false;
+    expect(await ble.requestDevice(services: ['ffe0']), isNull);
+  });
+
+  test('discovers, reads, writes and delivers every notification', () async {
+    final address = await pickAndConnect();
+
+    final services = await ble.discoverServices(address);
+    final characteristic = services.single.characteristics!.single;
+    expect(characteristic.uuid, echoCharacteristic);
+    expect(characteristic.properties.notify, isTrue);
+    expect(characteristic.descriptors!.single.uuid, echoDescriptor);
+
+    await ble.setCharacteristicNotification(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      enable: true,
+    );
+    final values = ble.onCharacteristicValueChanged
+        .map((e) => e.value.toList())
+        .take(2)
+        .toList();
+    await ble.writeCharacteristic(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      value: Uint8List.fromList([7, 8]),
+      withoutResponse: true,
+    );
+    expect(await values, [
+      [7, 8],
+      [8, 9],
+    ]);
+
+    expect(
+      await ble.readCharacteristic(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+      ),
+      [8, 9],
+    );
+    expect(
+      String.fromCharCodes(
+        await ble.readDescriptor(
+          address: address,
+          serviceUuid: 'ffe0',
+          characteristicUuid: 'ffe1',
+          descriptorUuid: '2901',
+        ),
+      ),
+      'Echo',
+    );
+  });
+
+  test('reports a link the peripheral drops', () async {
+    await pickAndConnect();
+    final dropped = ble.onConnectionStateChanged.first;
+
+    bluetooth.device.dropLink();
+
+    expect((await dropped).state, GattConnectionState.disconnected);
+  });
+
+  test('refuses to scan, and a device it was never given', () async {
+    await expectLater(
+      ble.start(),
+      throwsA(
+        isA<PlatformException>().having((e) => e.code, 'code', 'unsupported'),
+      ),
+    );
+    await expectLater(
+      ble.connect(address: 'unknown'),
+      throwsA(isA<PlatformException>()),
+    );
+  });
+}

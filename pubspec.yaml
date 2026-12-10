@@ -1,6 +1,6 @@
 name: flutter_ble_central
 description: A Flutter package for scanning BLE data in central mode.
-version: 1.1.1
+version: 1.2.0
 homepage: https://github.com/juliansteenbakker/flutter_ble_central
 repository: https://github.com/juliansteenbakker/flutter_ble_central
 issue_tracker: https://github.com/juliansteenbakker/flutter_ble_central/issues
@@ -12,9 +12,14 @@ environment:
 # Generating json:  dart run build_runner build
 
 dependencies:
+  bluez: ">=0.8.3 <0.10.0"
+  dbus: ">=0.7.12 <0.9.0"
   flutter:
     sdk: flutter
+  flutter_web_plugins:
+    sdk: flutter
   json_annotation: ^4.9.0
+  web: ">=1.0.0 <2.0.0"
 
 dev_dependencies:
   build_runner: ^2.1.8
@@ -35,5 +40,10 @@ flutter:
       macos:
         pluginClass: FlutterBleCentralPlugin
         sharedDarwinSource: true
+      linux:
+        dartPluginClass: FlutterBleCentralLinux
+      web:
+        pluginClass: FlutterBleCentralWeb
+        fileName: flutter_ble_central_web.dart
       windows:
         pluginClass: FlutterBleCentralPluginCApi

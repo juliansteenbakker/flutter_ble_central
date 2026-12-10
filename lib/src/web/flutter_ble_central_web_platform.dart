@@ -1,0 +1,477 @@
+import 'dart:async';
+import 'dart:js_interop';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_ble_central/src/core/ble_central_platform.dart';
+import 'package:flutter_ble_central/src/web/web_bluetooth.dart';
+import 'package:web/web.dart' show DOMException, Event;
+
+// Values of the Dart enums that cross the channel.
+const _stateUnsupported = 1;
+const _statePoweredOff = 3;
+const _stateIdle = 4;
+const _permissionGranted = 0;
+const _permissionUnsupported = 6;
+const _gattDisconnected = 0;
+const _gattConnecting = 1;
+const _gattConnected = 2;
+
+/// The web implementation, over Web Bluetooth.
+///
+/// Pages cannot scan: the user picks each device in the browser's picker,
+/// through `requestDevice`, and the device's id is its address from then on.
+/// Only the services named when it was picked are reachable.
+class BleCentralWebPlatform extends BleCentralPlatform {
+  /// Creates the implementation on [bluetooth], `navigator.bluetooth` by
+  /// default.
+  BleCentralWebPlatform({Bluetooth? bluetooth})
+      : _bluetooth = bluetooth ?? navigatorBluetooth {
+    // The browser reports no changes, so a new listener is told once.
+    _controller('ble_state_changed').onListen = _publishState;
+  }
+
+  final Bluetooth? _bluetooth;
+  final Map<String, StreamController<Object?>> _events = {};
+  final Map<String, _Device> _devices = {};
+
+  @override
+  Stream<Object?> events(String name) => _controller(name).stream;
+
+  StreamController<Object?> _controller(String name) =>
+      _events.putIfAbsent(name, StreamController<Object?>.broadcast);
+
+  void _publish(String name, Object? event) {
+    final controller = _events[name];
+    if (controller != null && controller.hasListener) controller.add(event);
+  }
+
+  @override
+  Future<T?> invokeMethod<T>(String method, [Object? arguments]) async {
+    final args = arguments is Map ? arguments : const <Object?, Object?>{};
+    _Device device() => _device(args['address']! as String);
+    final Object? result;
+    switch (method) {
+      case 'isSupported':
+        result = _bluetooth != null;
+      case 'isBluetoothOn':
+        result = await _available();
+      case 'requestPermission' || 'hasPermission':
+        // The browser asks for each device when it is picked.
+        result =
+            _bluetooth != null ? _permissionGranted : _permissionUnsupported;
+      case 'requestDevice':
+        result = await _requestDevice(args);
+      case 'connect':
+        await device().connect();
+        result = null;
+      case 'disconnect':
+        device().disconnect();
+        result = null;
+      case 'getConnectionState':
+        result = _devices[args['address']]?.connected ?? false
+            ? _gattConnected
+            : _gattDisconnected;
+      case 'discoverServices':
+        result = await device().discover();
+      case 'readCharacteristic':
+        result = await device().readCharacteristic(_key(args));
+      case 'writeCharacteristic':
+        await device().writeCharacteristic(
+          _key(args),
+          args['value']! as Uint8List,
+          withoutResponse: args['withoutResponse'] as bool? ?? false,
+        );
+        result = null;
+      case 'setCharacteristicNotification':
+        await device().setNotification(
+          _key(args),
+          enable: args['enable']! as bool,
+        );
+        result = null;
+      case 'readDescriptor':
+        result = await device().readDescriptor(_key(args));
+      case 'writeDescriptor':
+        await device().writeDescriptor(
+          _key(args),
+          args['value']! as Uint8List,
+        );
+        result = null;
+      case 'requestMtu':
+        // Web Bluetooth does not tell; the minimum is always safe.
+        result = 23;
+      default:
+        throw PlatformException(
+          code: 'unsupported',
+          message: '$method is not supported on the web',
+        );
+    }
+    return result as T?;
+  }
+
+  Bluetooth get _api =>
+      _bluetooth ??
+      (throw PlatformException(
+        code: 'unsupported',
+        message: 'This browser has no Web Bluetooth',
+      ));
+
+  Future<bool> _available() async {
+    final bluetooth = _bluetooth;
+    if (bluetooth == null) return false;
+    try {
+      return (await bluetooth.getAvailability().toDart).toDart;
+    } on Object {
+      return false;
+    }
+  }
+
+  _Device _device(String address) =>
+      _devices[address] ??
+      (throw PlatformException(
+        code: 'CONNECTION_ERROR',
+        message: 'Unknown device $address; get it from requestDevice',
+      ));
+
+  Future<Map<String, Object?>?> _requestDevice(
+    Map<Object?, Object?> args,
+  ) async {
+    final services = [
+      for (final uuid in args['services'] as List<Object?>? ?? const [])
+        normalizeUuid(uuid! as String),
+    ];
+    final optional = [
+      for (final uuid in args['optionalServices'] as List<Object?>? ?? const [])
+        normalizeUuid(uuid! as String),
+    ];
+    final namePrefix = args['namePrefix'] as String?;
+    final acceptAll = args['acceptAllDevices'] as bool? ?? false;
+    final options = acceptAll
+        ? RequestDeviceOptions(
+            acceptAllDevices: true,
+            optionalServices:
+                [...services, ...optional].map((s) => s.toJS).toList().toJS,
+          )
+        : RequestDeviceOptions(
+            filters: [
+              if (services.isNotEmpty)
+                BluetoothLEScanFilter(
+                  services: services.map((s) => s.toJS).toList().toJS,
+                  namePrefix: namePrefix,
+                ),
+              if (services.isEmpty && namePrefix != null)
+                BluetoothLEScanFilter(namePrefix: namePrefix),
+            ].toJS,
+            optionalServices: optional.map((s) => s.toJS).toList().toJS,
+          );
+
+    final BluetoothDevice picked;
+    try {
+      picked = await _api.requestDevice(options).toDart;
+    } on Object catch (e) {
+      // NotFoundError: the user closed the picker without choosing.
+      if (_isNotFound(e)) return null;
+      throw PlatformException(code: 'REQUEST_DEVICE_ERROR', message: '$e');
+    }
+    final device = _devices[picked.id] ??= _Device(this, picked);
+    return {'address': device.address, 'name': picked.name};
+  }
+
+  ({String service, String characteristic, String? descriptor}) _key(
+    Map<Object?, Object?> args,
+  ) =>
+      (
+        service: normalizeUuid(args['serviceUuid']! as String),
+        characteristic: normalizeUuid(args['characteristicUuid']! as String),
+        descriptor: switch (args['descriptorUuid']) {
+          final String uuid => normalizeUuid(uuid),
+          _ => null,
+        },
+      );
+
+  void _publishState() {
+    unawaited(
+      _available().then(
+        (on) => _publish(
+          'ble_state_changed',
+          _bluetooth == null
+              ? _stateUnsupported
+              : on
+                  ? _stateIdle
+                  : _statePoweredOff,
+        ),
+      ),
+    );
+  }
+}
+
+typedef _Key = ({String service, String characteristic, String? descriptor});
+
+class _Device {
+  _Device(this._owner, this._device) {
+    _device.addEventListener(
+      'gattserverdisconnected',
+      ((Event _) {
+        _clear();
+        _owner._publish(
+          'connection_state',
+          {'address': address, 'state': _gattDisconnected},
+        );
+      }).toJS,
+    );
+  }
+
+  final BleCentralWebPlatform _owner;
+  final BluetoothDevice _device;
+  final Map<_Key, BluetoothRemoteGATTCharacteristic> _characteristics = {};
+  final Map<_Key, BluetoothRemoteGATTDescriptor> _descriptors = {};
+  final Map<_Key, JSFunction> _listeners = {};
+
+  String get address => _device.id;
+
+  bool get connected => _device.gatt?.connected ?? false;
+
+  BluetoothRemoteGATTServer get _server =>
+      _device.gatt ??
+      (throw PlatformException(
+        code: 'CONNECTION_ERROR',
+        message: 'The device has no GATT server',
+      ));
+
+  void _state(int state) => _owner._publish(
+        'connection_state',
+        {'address': address, 'state': state},
+      );
+
+  Future<void> connect() async {
+    if (connected) {
+      _state(_gattConnected);
+      return;
+    }
+    _state(_gattConnecting);
+    try {
+      await _server.connect().toDart;
+    } on Object catch (e) {
+      _state(_gattDisconnected);
+      throw PlatformException(code: 'CONNECTION_ERROR', message: '$e');
+    }
+    _state(_gattConnected);
+  }
+
+  void disconnect() => _device.gatt?.disconnect();
+
+  void _clear() {
+    for (final MapEntry(:key, value: listener) in _listeners.entries) {
+      _characteristics[key]
+          ?.removeEventListener('characteristicvaluechanged', listener);
+    }
+    _listeners.clear();
+    _characteristics.clear();
+    _descriptors.clear();
+  }
+
+  Future<List<Object?>> discover() async {
+    final List<BluetoothRemoteGATTService> services;
+    try {
+      services = (await _server.getPrimaryServices().toDart).toDart;
+    } on Object catch (e) {
+      // NotFoundError: none of the services this page may use is there.
+      if (_isNotFound(e)) return [];
+      throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
+    }
+    _clear();
+    final result = <Object?>[];
+    for (final service in services) {
+      final characteristics = <Object?>[];
+      for (final characteristic in await _all(service.getCharacteristics())) {
+        final key = (
+          service: service.uuid,
+          characteristic: characteristic.uuid,
+          descriptor: null,
+        );
+        _characteristics.putIfAbsent(key, () => characteristic);
+        final descriptors = <Object?>[];
+        for (final descriptor in await _all(characteristic.getDescriptors())) {
+          _descriptors.putIfAbsent(
+            (
+              service: service.uuid,
+              characteristic: characteristic.uuid,
+              descriptor: descriptor.uuid,
+            ),
+            () => descriptor,
+          );
+          descriptors.add({
+            'uuid': descriptor.uuid,
+            'characteristicUuid': characteristic.uuid,
+            'serviceUuid': service.uuid,
+          });
+        }
+        final p = characteristic.properties;
+        characteristics.add({
+          'uuid': characteristic.uuid,
+          'serviceUuid': service.uuid,
+          'properties': {
+            'broadcast': p.broadcast,
+            'read': p.read,
+            'writeWithoutResponse': p.writeWithoutResponse,
+            'write': p.write,
+            'notify': p.notify,
+            'indicate': p.indicate,
+            'authenticatedSignedWrites': p.authenticatedSignedWrites,
+            'extendedProperties': p.reliableWrite || p.writableAuxiliaries,
+          },
+          'descriptors': descriptors,
+        });
+      }
+      result.add({
+        'uuid': service.uuid,
+        'isPrimary': service.isPrimary,
+        'characteristics': characteristics,
+      });
+    }
+    return result;
+  }
+
+  /// The items of [promise], or none when the browser reports there are
+  /// none, which it does by rejecting.
+  static Future<List<T>> _all<T extends JSAny?>(
+    JSPromise<JSArray<T>> promise,
+  ) async {
+    try {
+      return (await promise.toDart).toDart;
+    } on Object catch (e) {
+      if (_isNotFound(e)) return [];
+      rethrow;
+    }
+  }
+
+  BluetoothRemoteGATTCharacteristic _characteristic(_Key key) =>
+      _characteristics[(
+        service: key.service,
+        characteristic: key.characteristic,
+        descriptor: null,
+      )] ??
+      (throw PlatformException(
+        code: 'NOT_FOUND',
+        message: '${key.characteristic} was not discovered; call '
+            'discoverServices first',
+      ));
+
+  Future<Uint8List> readCharacteristic(_Key key) async {
+    try {
+      return _bytes(await _characteristic(key).readValue().toDart);
+    } on PlatformException {
+      rethrow;
+    } on Object catch (e) {
+      throw PlatformException(code: 'READ_ERROR', message: '$e');
+    }
+  }
+
+  Future<void> writeCharacteristic(
+    _Key key,
+    Uint8List value, {
+    required bool withoutResponse,
+  }) async {
+    final characteristic = _characteristic(key);
+    try {
+      await (withoutResponse
+              ? characteristic.writeValueWithoutResponse(value.toJS)
+              : characteristic.writeValueWithResponse(value.toJS))
+          .toDart;
+    } on Object catch (e) {
+      throw PlatformException(code: 'WRITE_ERROR', message: '$e');
+    }
+  }
+
+  Future<void> setNotification(_Key key, {required bool enable}) async {
+    final characteristic = _characteristic(key);
+    final plain = (
+      service: key.service,
+      characteristic: key.characteristic,
+      descriptor: null,
+    );
+    try {
+      if (!enable) {
+        final listener = _listeners.remove(plain);
+        if (listener != null) {
+          characteristic.removeEventListener(
+            'characteristicvaluechanged',
+            listener,
+          );
+        }
+        await characteristic.stopNotifications().toDart;
+        return;
+      }
+      if (!_listeners.containsKey(plain)) {
+        final listener = ((Event _) {
+          final value = characteristic.value;
+          if (value == null) return;
+          _owner._publish('characteristic_value', {
+            'address': address,
+            'serviceUuid': key.service,
+            'characteristicUuid': key.characteristic,
+            'value': _bytes(value),
+          });
+        }).toJS;
+        _listeners[plain] = listener;
+        characteristic.addEventListener('characteristicvaluechanged', listener);
+      }
+      await characteristic.startNotifications().toDart;
+    } on Object catch (e) {
+      throw PlatformException(code: 'NOTIFICATION_ERROR', message: '$e');
+    }
+  }
+
+  BluetoothRemoteGATTDescriptor _descriptor(_Key key) =>
+      _descriptors[key] ??
+      (throw PlatformException(
+        code: 'NOT_FOUND',
+        message: '${key.descriptor} was not discovered; call '
+            'discoverServices first',
+      ));
+
+  Future<Uint8List> readDescriptor(_Key key) async {
+    try {
+      return _bytes(await _descriptor(key).readValue().toDart);
+    } on PlatformException {
+      rethrow;
+    } on Object catch (e) {
+      throw PlatformException(code: 'READ_ERROR', message: '$e');
+    }
+  }
+
+  Future<void> writeDescriptor(_Key key, Uint8List value) async {
+    try {
+      await _descriptor(key).writeValue(value.toJS).toDart;
+    } on PlatformException {
+      rethrow;
+    } on Object catch (e) {
+      throw PlatformException(code: 'WRITE_ERROR', message: '$e');
+    }
+  }
+
+  /// A copy of [view]; the browser reuses the buffer behind a notification.
+  static Uint8List _bytes(JSDataView view) {
+    final data = view.toDart;
+    return Uint8List.fromList(
+      data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    );
+  }
+}
+
+/// [uuid] in its lowercase 128-bit form, which Web Bluetooth accepts.
+String normalizeUuid(String uuid) {
+  final value = uuid.trim().toLowerCase();
+  return switch (value.length) {
+    4 => '0000$value-0000-1000-8000-00805f9b34fb',
+    8 => '$value-0000-1000-8000-00805f9b34fb',
+    _ => value,
+  };
+}
+
+/// Whether [error] is the `NotFoundError` the browser rejects with when the
+/// picker is closed or nothing matches.
+bool _isNotFound(Object error) {
+  final value = error as JSAny?;
+  return value.isA<DOMException>() &&
+      (value! as DOMException).name == 'NotFoundError';
+}

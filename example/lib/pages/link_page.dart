@@ -4,6 +4,7 @@
  * BSD-style license that can be found in the LICENSE file.
  */
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_ble_central/flutter_ble_central.dart';
 import 'package:flutter_ble_central_example/central_controller.dart';
@@ -81,7 +82,7 @@ class _ScanPanel extends StatelessWidget {
             Expanded(
               child: FilledButton(
                 onPressed: scanning ? null : controller.startScan,
-                child: const Text('Start scan'),
+                child: const Text(kIsWeb ? 'Pick device' : 'Start scan'),
               ),
             ),
             Expanded(

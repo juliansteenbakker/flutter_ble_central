@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import dev.steenbakker.flutter_ble_central.callbacks.ScanResultCallback
+import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanSettings
 import android.os.ParcelUuid
@@ -24,6 +25,7 @@ import androidx.core.content.ContextCompat
 import dev.steenbakker.flutter_ble_central.FlutterBleCentralManager.Companion.REQUEST_ENABLE_BT
 import dev.steenbakker.flutter_ble_central.FlutterBleCentralManager.Companion.REQUEST_PERMISSION_BT
 import dev.steenbakker.flutter_ble_central.handlers.BondStateHandler
+import dev.steenbakker.flutter_ble_central.handlers.MtuChangedHandler
 import dev.steenbakker.flutter_ble_central.handlers.CharacteristicValueHandler
 import dev.steenbakker.flutter_ble_central.handlers.ConnectionStateHandler
 import dev.steenbakker.flutter_ble_central.handlers.ScanErrorHandler
@@ -77,6 +79,7 @@ class FlutterBleCentralPlugin :
 
   /** Handler for reporting bond state changes to Flutter. */
   private lateinit var bondStateHandler: BondStateHandler
+  private lateinit var mtuChangedHandler: MtuChangedHandler
 
   /** BLE manager responsible for low-level Bluetooth operations. */
   private var flutterBleCentralManager: FlutterBleCentralManager? = null
@@ -132,6 +135,9 @@ class FlutterBleCentralPlugin :
   /** The filters the running scan was started with, so a refresh keeps them. */
   private var currentScanFilters: List<ScanFilter>? = null
 
+  /** Counts scan starts, including refreshes, against Android's limit. */
+  private val scanStartLimiter = ScanStartLimiter()
+
   override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
     methodChannel = MethodChannel(
       flutterPluginBinding.binaryMessenger,
@@ -151,18 +157,19 @@ class FlutterBleCentralPlugin :
     connectionStateHandler = ConnectionStateHandler(flutterPluginBinding)
     characteristicValueHandler = CharacteristicValueHandler(flutterPluginBinding)
     bondStateHandler = BondStateHandler(flutterPluginBinding)
+    mtuChangedHandler = MtuChangedHandler(flutterPluginBinding)
     flutterBleCentralManager = FlutterBleCentralManager(flutterPluginBinding.applicationContext)
     gattConnectionManager = GattConnectionManager(
       flutterPluginBinding.applicationContext,
       connectionStateHandler,
       characteristicValueHandler,
-      bondStateHandler
+      bondStateHandler,
+      mtuChangedHandler
     )
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-    // Clean up scan refresh timer
-    cancelScanRefresh()
+    dropScan()
     // Unregister Bluetooth state receiver
     unregisterBluetoothReceiver()
     methodChannel.setMethodCallHandler(null)
@@ -311,13 +318,34 @@ class FlutterBleCentralPlugin :
       ScanFilter.Builder().setServiceUuid(ParcelUuid(parsed)).build()
     }
 
-    scanCallback = ScanResultCallback(scanResultHandler, scanErrorHandler)
+    // Starting anyway would look like success while Android delivers nothing.
+    // Checked first, so a refused start leaves a running scan alone.
+    val waitMs = scanStartLimiter.waitMs()
+    if (waitMs > 0) {
+      safeResult(result) {
+        result.error(
+          "scanThrottled",
+          "Android allows 5 scan starts per 30 seconds, retry in $waitMs ms",
+          waitMs
+        )
+      }
+      return
+    }
+
+    // A scan that is still running would otherwise be left registered with
+    // Android behind the new one, and every scan left like that counts against
+    // the app's scanner limit until Android refuses to register any more.
+    dropScan()
+
+    val callback = ScanResultCallback(scanResultHandler, scanErrorHandler, ::onScanFailed)
 
     try {
       val builtSettings = scanSettings.build()
+      flutterBleCentralManager?.startScan(filters, builtSettings, callback)
+      scanStartLimiter.recordStart()
+      scanCallback = callback
       currentScanSettings = builtSettings
       currentScanFilters = filters
-      flutterBleCentralManager?.startScan(filters, builtSettings, scanCallback!!)
 
       // Schedule scan refresh after 4 minutes (240,000 milliseconds)
       scheduleScanRefresh()
@@ -325,9 +353,36 @@ class FlutterBleCentralPlugin :
       safeResult(result) {
         result.success(CentralBluetoothState.Ready.ordinal)
       }
+    } catch (e: BluetoothOffException) {
+      safeResult(result) {
+        result.success(CentralBluetoothState.TurnedOff.ordinal)
+      }
     } catch (e: Exception) {
       safeResult(result) {
         result.error("startScan", e.message, null)
+      }
+    }
+  }
+
+  /** Stop the running scan, if any, and forget it. */
+  private fun dropScan() {
+    cancelScanRefresh()
+    scanCallback?.let { flutterBleCentralManager?.stopScan(it) }
+    scanCallback = null
+    currentScanSettings = null
+    currentScanFilters = null
+  }
+
+  /** Android ended the scan itself, so it no longer runs and must not be refreshed. */
+  private fun onScanFailed(callback: ScanResultCallback, errorCode: Int) {
+    // The one failure that leaves the scan running.
+    if (errorCode == ScanCallback.SCAN_FAILED_ALREADY_STARTED) return
+    Handler(Looper.getMainLooper()).post {
+      if (scanCallback === callback) {
+        cancelScanRefresh()
+        scanCallback = null
+        currentScanSettings = null
+        currentScanFilters = null
       }
     }
   }
@@ -367,12 +422,21 @@ class FlutterBleCentralPlugin :
     val settings = currentScanSettings
 
     if (callback != null && settings != null) {
+      // A refresh is a start too; one Android would refuse leaves the app
+      // without a scan, so it waits until the budget allows it.
+      val waitMs = scanStartLimiter.waitMs()
+      if (waitMs > 0) {
+        scanRefreshRunnable = Runnable { refreshScan() }
+        scanRefreshHandler.postDelayed(scanRefreshRunnable!!, waitMs)
+        return
+      }
       try {
         // Stop the current scan
         flutterBleCentralManager?.stopScan(callback)
 
         // Restart the scan with the same settings and filters
         flutterBleCentralManager?.startScan(currentScanFilters, settings, callback)
+        scanStartLimiter.recordStart()
 
         // Schedule the next refresh
         scheduleScanRefresh()
@@ -387,16 +451,7 @@ class FlutterBleCentralPlugin :
    * Stop BLE scan if running.
    */
   private fun handleStop(result: Result) {
-    // Cancel the refresh timer
-    cancelScanRefresh()
-
-    if (scanCallback != null) {
-      flutterBleCentralManager?.stopScan(scanCallback!!)
-      scanCallback = null
-    }
-
-    currentScanSettings = null
-    currentScanFilters = null
+    dropScan()
 
     safeResult(result) {
       result.success(CentralBluetoothState.Ready.ordinal)
@@ -634,6 +689,11 @@ class FlutterBleCentralPlugin :
    * Called when Bluetooth state changes.
    */
   private fun onBluetoothStateChanged(state: Int) {
+    // Android ends every scan when the adapter turns off and does not resume
+    // them, so the scan is forgotten here and a new start begins cleanly.
+    if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+      dropScan()
+    }
     val centralState = when (state) {
       BluetoothAdapter.STATE_OFF -> CentralState.poweredOff
       BluetoothAdapter.STATE_TURNING_OFF -> CentralState.poweredOff
@@ -1402,9 +1462,10 @@ class FlutterBleCentralPlugin :
       // in the meantime.
       val activity = activityBinding?.activity ?: return false
 
-      var hasAllPermissions = true
       var shouldShowRationale = false
 
+      // Empty when the request was interrupted, which grants nothing.
+      var hasAllPermissions = permissions.isNotEmpty()
       for (i in permissions.indices) {
         val grantResult = grantResults[i]
         val permission = permissions[i]
@@ -1435,8 +1496,7 @@ class FlutterBleCentralPlugin :
         }
       }
 
-      flutterBleCentralManager?.permissionResultCallback?.invoke(resultState)
-      flutterBleCentralManager?.permissionResultCallback = null
+      flutterBleCentralManager?.completePermissionRequest(resultState)
     }
     return true
   }
@@ -1460,9 +1520,10 @@ class FlutterBleCentralPlugin :
   }
 
   override fun onDetachedFromActivity() {
-    cancelScanRefresh()
-    flutterBleCentralManager?.permissionResultCallback?.invoke(CentralBluetoothState.Denied)
-    flutterBleCentralManager?.permissionResultCallback = null
+    // The scan and its refresh carry on without an activity; cancelling the
+    // refresh here left a scan running past a rotation without one.
+    flutterBleCentralManager?.completePermissionRequest(CentralBluetoothState.Denied)
+    flutterBleCentralManager?.completeEnableRequest(false)
     // Unregister lifecycle callbacks
     activityBinding?.activity?.application?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
     activityBinding = null
@@ -1477,8 +1538,7 @@ class FlutterBleCentralPlugin :
     data: Intent?
   ): Boolean {
     if (requestCode == REQUEST_ENABLE_BT) {
-      flutterBleCentralManager?.bluetoothEnabledCallback?.invoke(resultCode == Activity.RESULT_OK)
-      flutterBleCentralManager?.bluetoothEnabledCallback = null
+      flutterBleCentralManager?.completeEnableRequest(resultCode == Activity.RESULT_OK)
     }
     return true
   }

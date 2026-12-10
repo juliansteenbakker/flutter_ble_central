@@ -89,18 +89,24 @@ Set<String> get unsupportedHere {
     };
   }
   if (Platform.isWindows) {
-    return const {
+    return {
       'readRssi',
       'readPhy',
       'setPreferredPhy',
-      'requestConnectionPriority',
-      'getBondState',
+      if (!_isWindows11) 'requestConnectionPriority',
       'beginReliableWrite',
       'executeReliableWrite',
       'abortReliableWrite',
     };
   }
   return const {};
+}
+
+// Windows 11 still reports itself as 10.0; the build number tells them apart.
+bool get _isWindows11 {
+  final version = Platform.operatingSystemVersion;
+  final build = RegExp(r'Build (\d+)').firstMatch(version);
+  return build != null && int.parse(build.group(1)!) >= 22000;
 }
 
 /// One line of the protocol the orchestrator reads.

@@ -368,6 +368,19 @@ void main() {
       expect(event.address, 'AA:BB');
       expect(event.state, BondState.bonded);
     });
+
+    test("connection priorities carry Android's constants", () {
+      expect(ConnectionPriority.balanced.value, 0);
+      expect(ConnectionPriority.high.value, 1);
+      expect(ConnectionPriority.lowPower.value, 2);
+    });
+
+    test('an MTU change', () {
+      final event = MtuChange.fromPlatform({'address': 'AA:BB', 'mtu': 247});
+
+      expect(event.address, 'AA:BB');
+      expect(event.mtu, 247);
+    });
   });
 
   group('settings shortcuts', () {

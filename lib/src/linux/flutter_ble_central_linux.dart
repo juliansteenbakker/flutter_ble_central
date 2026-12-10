@@ -1,0 +1,716 @@
+import 'dart:async';
+
+import 'package:bluez/bluez.dart';
+import 'package:dbus/dbus.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_ble_central/src/core/ble_central_platform.dart';
+
+const _bluez = 'org.bluez';
+const _adapterInterface = 'org.bluez.Adapter1';
+const _deviceInterface = 'org.bluez.Device1';
+const _serviceInterface = 'org.bluez.GattService1';
+const _characteristicInterface = 'org.bluez.GattCharacteristic1';
+const _descriptorInterface = 'org.bluez.GattDescriptor1';
+
+// Values of the Dart enums that cross the channel.
+const _stateUnknown = 0;
+const _stateUnsupported = 1;
+const _statePoweredOff = 3;
+const _stateIdle = 4;
+const _permissionGranted = 0;
+const _permissionTurnedOff = 5;
+const _permissionUnsupported = 6;
+const _permissionReady = 8;
+const _gattDisconnected = 0;
+const _gattConnecting = 1;
+const _gattConnected = 2;
+const _bondNone = 10;
+const _bondBonding = 11;
+const _bondBonded = 12;
+
+/// The Linux implementation, over BlueZ on the system D-Bus.
+///
+/// Addresses are the `AA:BB:CC:DD:EE:FF` form BlueZ uses. BlueZ chooses the
+/// MTU, connection interval and PHY itself, so the calls that set them throw
+/// `unsupported`, as does reliable write.
+class FlutterBleCentralLinux extends BleCentralPlatform {
+  /// Creates the implementation on [bus], the system bus by default.
+  FlutterBleCentralLinux({DBusClient? bus}) : _bus = bus;
+
+  /// Makes this the implementation in use.
+  static void registerWith() {
+    BleCentralPlatform.instance = FlutterBleCentralLinux();
+  }
+
+  DBusClient? _bus;
+  BlueZClient? _client;
+  Future<BlueZClient>? _opening;
+  BlueZAdapter? _adapter;
+
+  final Map<String, StreamController<Object?>> _events = {};
+  final Map<String, _Peripheral> _peripherals = {};
+  final List<StreamSubscription<Object?>> _scanSubscriptions = [];
+  Set<String> _scanServices = const {};
+  bool _scanning = false;
+
+  @override
+  Stream<Object?> events(String name) => _controller(name).stream;
+
+  StreamController<Object?> _controller(String name) =>
+      _events.putIfAbsent(name, StreamController<Object?>.broadcast);
+
+  void _publish(String name, Object? event) {
+    final controller = _events[name];
+    if (controller != null && controller.hasListener) controller.add(event);
+  }
+
+  void _publishState(String address, int state) =>
+      _publish('connection_state', {'address': address, 'state': state});
+
+  @override
+  Future<T?> invokeMethod<T>(String method, [Object? arguments]) async {
+    final args = arguments is Map ? arguments : const <Object?, Object?>{};
+    String address() => _normalize(args['address']! as String);
+    final Object? result;
+    switch (method) {
+      case 'isSupported':
+        result = await _tryAdapter() != null;
+      case 'isBluetoothOn':
+        result = (await _tryAdapter())?.powered ?? false;
+      case 'enableBluetooth':
+        final adapter = await _tryAdapter();
+        if (adapter != null && !adapter.powered) await adapter.setPowered(true);
+        result = adapter?.powered ?? false;
+      case 'requestPermission' || 'hasPermission':
+        // Access to BlueZ is granted by D-Bus policy, not asked for.
+        result = await _tryAdapter() != null
+            ? _permissionGranted
+            : _permissionUnsupported;
+      case 'start':
+        result = await _startScan(args);
+      case 'stop':
+        await _stopScan();
+        result = _permissionReady;
+      case 'connect':
+        await _connect(address(), args['timeout'] as int? ?? 15);
+        result = null;
+      case 'disconnect':
+        await _peripheral(address()).device.disconnect();
+        result = null;
+      case 'getConnectionState':
+        final device = await _device(address());
+        result =
+            device?.connected ?? false ? _gattConnected : _gattDisconnected;
+      case 'discoverServices':
+        result = await _peripheral(address()).discover();
+      case 'readCharacteristic':
+        result = await _peripheral(address()).read(
+          _characteristic(args),
+        );
+      case 'writeCharacteristic':
+        await _peripheral(address()).write(
+          _characteristic(args),
+          args['value']! as Uint8List,
+          withoutResponse: args['withoutResponse'] as bool? ?? false,
+        );
+        result = null;
+      case 'setCharacteristicNotification':
+        await _peripheral(address()).setNotification(
+          _characteristic(args),
+          enable: args['enable']! as bool,
+        );
+        result = null;
+      case 'readDescriptor':
+        result = await _peripheral(address()).read(_descriptor(args));
+      case 'writeDescriptor':
+        await _peripheral(address()).write(
+          _descriptor(args),
+          args['value']! as Uint8List,
+          withoutResponse: false,
+        );
+        result = null;
+      case 'requestMtu':
+        result = await _peripheral(address()).mtu();
+      case 'readRssi':
+        result = _peripheral(address()).device.rssi;
+      case 'createBond':
+        await _createBond(address());
+        result = null;
+      case 'removeBond':
+        final device = await _device(address());
+        if (device != null) await device.adapter.removeDevice(device);
+        _peripherals.remove(address())?.close();
+        _publish('bond_state', {'address': address(), 'bondState': _bondNone});
+        result = null;
+      case 'getBondState':
+        final device = await _device(address());
+        result = device?.paired ?? false ? _bondBonded : _bondNone;
+      default:
+        throw PlatformException(
+          code: 'unsupported',
+          message: '$method is not supported on Linux',
+        );
+    }
+    return result as T?;
+  }
+
+  Future<BlueZClient> _client0() {
+    final client = _client;
+    if (client != null) return Future.value(client);
+    return _opening ??= () async {
+      final client = BlueZClient(bus: _bus ??= DBusClient.system());
+      await client.connect();
+      _watchAdapters(client);
+      return _client = client;
+    }();
+  }
+
+  Future<BlueZAdapter?> _tryAdapter() async {
+    try {
+      final client = await _client0();
+      final current = _adapter;
+      if (current != null && client.adapters.contains(current)) return current;
+      final adapters = client.adapters;
+      if (adapters.isEmpty) return null;
+      return _adapter =
+          adapters.firstWhere((a) => a.powered, orElse: () => adapters.first);
+    } on Object {
+      // No BlueZ, or no access to it.
+      return null;
+    }
+  }
+
+  Future<BlueZAdapter> _requireAdapter() async =>
+      await _tryAdapter() ??
+      (throw PlatformException(
+        code: 'unsupported',
+        message: 'No Bluetooth adapter found',
+      ));
+
+  void _watchAdapters(BlueZClient client) {
+    void publishState() {
+      final adapter =
+          _adapter ?? (client.adapters.isEmpty ? null : client.adapters.first);
+      _publish(
+        'ble_state_changed',
+        adapter == null
+            ? _stateUnsupported
+            : adapter.powered
+                ? _stateIdle
+                : _statePoweredOff,
+      );
+    }
+
+    for (final adapter in client.adapters) {
+      adapter.propertiesChanged.listen((changed) {
+        if (changed.contains('Powered')) publishState();
+      });
+    }
+    client.adapterAdded.listen((adapter) {
+      adapter.propertiesChanged.listen((changed) {
+        if (changed.contains('Powered')) publishState();
+      });
+      publishState();
+    });
+    client.adapterRemoved.listen((_) {
+      _adapter = null;
+      publishState();
+    });
+    // A listener that arrives later asks nothing, so it is told now.
+    _controller('ble_state_changed').onListen = () {
+      _publish(
+        'ble_state_changed',
+        client.adapters.isEmpty ? _stateUnknown : _stateIdle,
+      );
+      publishState();
+    };
+  }
+
+  Future<BlueZDevice?> _device(String address) async {
+    final adapter = await _requireAdapter();
+    final client = await _client0();
+    for (final device in client.devices) {
+      if (device.address.toUpperCase() == address &&
+          device.adapter.address == adapter.address) {
+        return device;
+      }
+    }
+    return null;
+  }
+
+  _Peripheral _peripheral(String address) =>
+      _peripherals[address] ??
+      (throw PlatformException(
+        code: 'CONNECTION_ERROR',
+        message: 'Device not connected',
+      ));
+
+  // Scanning
+
+  Future<int> _startScan(Map<Object?, Object?> settings) async {
+    final adapter = await _tryAdapter();
+    if (adapter == null) return _permissionUnsupported;
+    if (!adapter.powered) return _permissionTurnedOff;
+    final client = await _client0();
+
+    await _stopScan();
+    _scanServices = {
+      for (final uuid in settings['serviceUuids'] as List<Object?>? ?? [])
+        _normalizeUuid(uuid! as String),
+    };
+    bool onAdapter(BlueZDevice d) => d.adapter.address == adapter.address;
+    void watch(BlueZDevice device) => _scanSubscriptions.add(
+          // An advertisement shows up as a change of its signal strength or
+          // of what it carries.
+          device.propertiesChanged.listen((changed) {
+            if (changed.any(_advertised.contains)) _report(device);
+          }),
+        );
+    _scanSubscriptions.add(
+      client.deviceAdded.where(onAdapter).listen((device) {
+        watch(device);
+        _report(device);
+      }),
+    );
+    client.devices.where(onAdapter).forEach(watch);
+
+    _scanning = true;
+    try {
+      await adapter.setDiscoveryFilter(
+        uuids: _scanServices.isEmpty ? null : _scanServices.toList(),
+        transport: 'le',
+        duplicateData: true,
+      );
+      await adapter.startDiscovery();
+    } on Object {
+      await _stopScan();
+      rethrow;
+    }
+    return _permissionReady;
+  }
+
+  static const _advertised = {
+    'RSSI',
+    'ManufacturerData',
+    'ServiceData',
+    'UUIDs',
+    'Name',
+  };
+
+  void _report(BlueZDevice device) {
+    final services = [for (final uuid in device.uuids) '$uuid'];
+    if (_scanServices.isNotEmpty &&
+        !services.any((u) => _scanServices.contains(_normalizeUuid(u)))) {
+      return;
+    }
+    final name = device.name.isEmpty ? null : device.name;
+    _publish('scan_result', {
+      'device': {'address': device.address, 'name': name},
+      'rssi': device.rssi,
+      'scanRecord': {
+        'deviceName': name,
+        'manufacturerSpecificData': device.manufacturerData.isEmpty
+            ? null
+            : {
+                for (final MapEntry(:key, :value)
+                    in device.manufacturerData.entries)
+                  '${key.id}': Uint8List.fromList(value),
+              },
+        'serviceData': {
+          for (final MapEntry(:key, :value) in device.serviceData.entries)
+            '$key': Uint8List.fromList(value),
+        },
+        'serviceUuids': services,
+      },
+    });
+  }
+
+  Future<void> _stopScan() async {
+    for (final subscription in _scanSubscriptions) {
+      await subscription.cancel();
+    }
+    _scanSubscriptions.clear();
+    if (!_scanning) return;
+    _scanning = false;
+    await _adapter?.stopDiscovery().catchError((_) {});
+  }
+
+  // Connections
+
+  Future<void> _connect(String address, int timeoutSeconds) async {
+    final timeout = Duration(seconds: timeoutSeconds);
+    final device = await _device(address) ?? await _discover(address, timeout);
+    if (device == null) {
+      throw PlatformException(
+        code: 'CONNECTION_ERROR',
+        message: 'No peripheral with that address is in range',
+      );
+    }
+    final peripheral = _peripherals[address] ??= _Peripheral(this, device);
+    if (device.connected) {
+      _publishState(address, _gattConnected);
+      return;
+    }
+    _publishState(address, _gattConnecting);
+    try {
+      await device.connect().timeout(timeout);
+    } on Object catch (e) {
+      _publishState(address, _gattDisconnected);
+      peripheral.close();
+      _peripherals.remove(address);
+      await device.disconnect().catchError((_) {});
+      throw PlatformException(code: 'CONNECTION_ERROR', message: '$e');
+    }
+  }
+
+  /// Scans until BlueZ knows [address]; it only connects to devices it has
+  /// seen advertise.
+  Future<BlueZDevice?> _discover(String address, Duration timeout) async {
+    final adapter = await _requireAdapter();
+    final client = await _client0();
+    final found = client.deviceAdded
+        .where(
+          (d) =>
+              d.address.toUpperCase() == address &&
+              d.adapter.address == adapter.address,
+        )
+        .cast<BlueZDevice?>()
+        .first
+        .timeout(timeout, onTimeout: () => null);
+    // A scan the app started is already running, with its own filter.
+    if (_scanning) {
+      final device = await found;
+      return device;
+    }
+    await adapter.setDiscoveryFilter(transport: 'le');
+    await adapter.startDiscovery();
+    try {
+      return await found ?? await _device(address);
+    } finally {
+      await adapter.stopDiscovery().catchError((_) {});
+    }
+  }
+
+  Future<void> _createBond(String address) async {
+    final device = await _device(address);
+    if (device == null) {
+      throw PlatformException(
+        code: 'BOND_ERROR',
+        message: 'No peripheral with that address is known',
+      );
+    }
+    if (device.paired) {
+      _publish('bond_state', {'address': address, 'bondState': _bondBonded});
+      return;
+    }
+    _publish('bond_state', {'address': address, 'bondState': _bondBonding});
+    try {
+      await device.pair();
+    } on Object {
+      // Refused, or a ceremony needing input no agent answered.
+    }
+    _publish('bond_state', {
+      'address': address,
+      'bondState': device.paired ? _bondBonded : _bondNone,
+    });
+  }
+
+  DBusClient get _busOrThrow => _bus!;
+
+  /// Closes the D-Bus connection, if this implementation opened it.
+  Future<void> close() async {
+    await _stopScan();
+    for (final peripheral in _peripherals.values) {
+      peripheral.close();
+    }
+    _peripherals.clear();
+    await _client?.close();
+    _client = null;
+    _opening = null;
+    _adapter = null;
+  }
+}
+
+typedef _Key = ({String service, String characteristic, String? descriptor});
+
+_Key _characteristic(Map<Object?, Object?> args) => (
+      service: _normalizeUuid(args['serviceUuid']! as String),
+      characteristic: _normalizeUuid(args['characteristicUuid']! as String),
+      descriptor: null,
+    );
+
+_Key _descriptor(Map<Object?, Object?> args) => (
+      service: _normalizeUuid(args['serviceUuid']! as String),
+      characteristic: _normalizeUuid(args['characteristicUuid']! as String),
+      descriptor: _normalizeUuid(args['descriptorUuid']! as String),
+    );
+
+/// One peripheral and the GATT objects BlueZ made for it.
+class _Peripheral {
+  _Peripheral(this._owner, this.device) {
+    _connection = device.propertiesChanged.listen((changed) {
+      if (!changed.contains('Connected')) return;
+      _owner._publish('connection_state', {
+        'address': _address,
+        'state': device.connected ? _gattConnected : _gattDisconnected,
+      });
+      if (!device.connected) _dropNotifications();
+    });
+  }
+
+  final FlutterBleCentralLinux _owner;
+  final BlueZDevice device;
+  late final StreamSubscription<List<String>> _connection;
+  Map<_Key, DBusObjectPath> _paths = {};
+  final Map<_Key, StreamSubscription<DBusPropertiesChangedSignal>>
+      _notifications = {};
+  int _mtu = 23;
+
+  String get _address => device.address.toUpperCase();
+
+  Future<List<Object?>> discover() async {
+    if (!device.servicesResolved) {
+      await device.propertiesChanged
+          .firstWhere((_) => device.servicesResolved)
+          .timeout(const Duration(seconds: 30));
+    }
+    final objects = await DBusRemoteObjectManager(
+      _owner._busOrThrow,
+      name: _bluez,
+      path: DBusObjectPath('/'),
+    ).getManagedObjects();
+
+    String? text(DBusObjectPath path, String interface, String name) =>
+        switch (objects[path]?[interface]?[name]) {
+          // An object path is a string too.
+          final DBusString value => value.value,
+          _ => null,
+        };
+    List<String> flags(DBusObjectPath path) =>
+        switch (objects[path]?[_characteristicInterface]?['Flags']) {
+          final DBusArray value => value.asStringArray().toList(),
+          _ => const [],
+        };
+
+    final adapters = {
+      for (final path in objects.keys)
+        if (text(path, _adapterInterface, 'Address') == device.adapter.address)
+          path.value,
+    };
+    final devicePath = objects.keys
+        .firstWhere(
+          (path) =>
+              text(path, _deviceInterface, 'Address')?.toUpperCase() ==
+                  _address &&
+              adapters.contains(text(path, _deviceInterface, 'Adapter')),
+        )
+        .value;
+
+    final paths = <_Key, DBusObjectPath>{};
+    final services = <Object?>[];
+    var mtu = 23;
+    for (final servicePath in objects.keys) {
+      if (text(servicePath, _serviceInterface, 'Device') != devicePath) {
+        continue;
+      }
+      final serviceUuid =
+          _normalizeUuid(text(servicePath, _serviceInterface, 'UUID')!);
+      final characteristics = <Object?>[];
+      for (final path in objects.keys) {
+        if (text(path, _characteristicInterface, 'Service') !=
+            servicePath.value) {
+          continue;
+        }
+        final uuid =
+            _normalizeUuid(text(path, _characteristicInterface, 'UUID')!);
+        final key =
+            (service: serviceUuid, characteristic: uuid, descriptor: null);
+        paths.putIfAbsent(key, () => path);
+        // The MTU property arrived in BlueZ 5.62.
+        if (objects[path]?[_characteristicInterface]?['MTU']
+            case final DBusUint16 value) {
+          if (value.value > mtu) mtu = value.value;
+        }
+        final descriptors = <Object?>[];
+        for (final descriptorPath in objects.keys) {
+          if (text(descriptorPath, _descriptorInterface, 'Characteristic') !=
+              path.value) {
+            continue;
+          }
+          final descriptorUuid = _normalizeUuid(
+            text(descriptorPath, _descriptorInterface, 'UUID')!,
+          );
+          paths.putIfAbsent(
+            (
+              service: serviceUuid,
+              characteristic: uuid,
+              descriptor: descriptorUuid
+            ),
+            () => descriptorPath,
+          );
+          descriptors.add({
+            'uuid': descriptorUuid,
+            'characteristicUuid': uuid,
+            'serviceUuid': serviceUuid,
+          });
+        }
+        final f = flags(path);
+        characteristics.add({
+          'uuid': uuid,
+          'serviceUuid': serviceUuid,
+          'properties': {
+            'broadcast': f.contains('broadcast'),
+            'read': f.contains('read'),
+            'writeWithoutResponse': f.contains('write-without-response'),
+            'write': f.contains('write'),
+            'notify': f.contains('notify'),
+            'indicate': f.contains('indicate'),
+            'authenticatedSignedWrites':
+                f.contains('authenticated-signed-writes'),
+            'extendedProperties': f.contains('extended-properties'),
+          },
+          'descriptors': descriptors,
+        });
+      }
+      services.add({
+        'uuid': serviceUuid,
+        'isPrimary': objects[servicePath]?[_serviceInterface]?['Primary'] !=
+            const DBusBoolean(false),
+        'characteristics': characteristics,
+      });
+    }
+    _paths = paths;
+    if (mtu != _mtu) {
+      _mtu = mtu;
+      _owner._publish('mtu_changed', {'address': _address, 'mtu': mtu});
+    }
+    return services;
+  }
+
+  Future<int> mtu() async => _mtu;
+
+  DBusRemoteObject _object(_Key key) {
+    final path = _paths[key];
+    if (path == null) {
+      throw PlatformException(
+        code: 'NOT_FOUND',
+        message: '${key.descriptor ?? key.characteristic} was not discovered; '
+            'call discoverServices first',
+      );
+    }
+    return DBusRemoteObject(_owner._busOrThrow, name: _bluez, path: path);
+  }
+
+  String _interface(_Key key) =>
+      key.descriptor == null ? _characteristicInterface : _descriptorInterface;
+
+  Future<Uint8List> read(_Key key) async {
+    try {
+      final result = await _object(key).callMethod(
+        _interface(key),
+        'ReadValue',
+        [DBusDict.stringVariant({})],
+        replySignature: DBusSignature('ay'),
+      );
+      return Uint8List.fromList(result.returnValues[0].asByteArray().toList());
+    } on DBusMethodResponseException catch (e) {
+      throw PlatformException(code: 'READ_ERROR', message: '$e');
+    }
+  }
+
+  Future<void> write(
+    _Key key,
+    Uint8List value, {
+    required bool withoutResponse,
+  }) async {
+    try {
+      await _object(key).callMethod(
+        _interface(key),
+        'WriteValue',
+        [
+          DBusArray.byte(value),
+          DBusDict.stringVariant({
+            if (key.descriptor == null)
+              'type': DBusString(withoutResponse ? 'command' : 'request'),
+          }),
+        ],
+        replySignature: DBusSignature(''),
+      );
+    } on DBusMethodResponseException catch (e) {
+      throw PlatformException(code: 'WRITE_ERROR', message: '$e');
+    }
+  }
+
+  /// Turns notifications of [key] on or off.
+  ///
+  /// The values come from the characteristic object's own signals:
+  /// `package:bluez` reports a notification as a changed property name only,
+  /// so two that arrive together would read the same value.
+  Future<void> setNotification(_Key key, {required bool enable}) async {
+    final object = _object(key);
+    if (!enable) {
+      await _notifications.remove(key)?.cancel();
+      await object
+          .callMethod(
+            _characteristicInterface,
+            'StopNotify',
+            [],
+            replySignature: DBusSignature(''),
+          )
+          .catchError((_) => DBusMethodSuccessResponse());
+      return;
+    }
+    if (_notifications.containsKey(key)) return;
+    // Listening first registers the match rule before any value can come.
+    final subscription = object.propertiesChanged
+        .where((s) => s.propertiesInterface == _characteristicInterface)
+        .listen((signal) {
+      final value = signal.changedProperties['Value'];
+      if (value is DBusArray) {
+        _owner._publish('characteristic_value', {
+          'address': _address,
+          'serviceUuid': key.service,
+          'characteristicUuid': key.characteristic,
+          'value': Uint8List.fromList(value.asByteArray().toList()),
+        });
+      }
+    });
+    try {
+      await object.callMethod(
+        _characteristicInterface,
+        'StartNotify',
+        [],
+        replySignature: DBusSignature(''),
+      );
+    } on Object catch (e) {
+      await subscription.cancel();
+      throw PlatformException(code: 'NOTIFICATION_ERROR', message: '$e');
+    }
+    _notifications[key] = subscription;
+  }
+
+  void _dropNotifications() {
+    for (final subscription in _notifications.values) {
+      unawaited(subscription.cancel());
+    }
+    _notifications.clear();
+  }
+
+  void close() {
+    _dropNotifications();
+    unawaited(_connection.cancel());
+  }
+}
+
+/// [address] in the form BlueZ reports it.
+String _normalize(String address) => address.toUpperCase();
+
+/// [uuid] in its lowercase 128-bit form.
+String _normalizeUuid(String uuid) {
+  final value = uuid.trim().toLowerCase();
+  return switch (value.length) {
+    4 => '0000$value-0000-1000-8000-00805f9b34fb',
+    8 => '$value-0000-1000-8000-00805f9b34fb',
+    _ => value,
+  };
+}
