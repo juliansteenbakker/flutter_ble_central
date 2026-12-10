@@ -67,7 +67,8 @@ final class GattConnectionManager: NSObject {
         }
     }
 
-    private let centralManager: CBCentralManager
+    /// Set by `attach`, since the central manager is created after this.
+    private var centralManager: CBCentralManager!
     private let queue: DispatchQueue
 
     private let connectionStateHandler: ConnectionEventHandler
@@ -86,16 +87,20 @@ final class GattConnectionManager: NSObject {
     private var rssiResults: [UUID: FlutterResult] = [:]
 
     init(
-        centralManager: CBCentralManager,
         queue: DispatchQueue,
         connectionStateHandler: ConnectionEventHandler,
         characteristicValueHandler: ConnectionEventHandler
     ) {
-        self.centralManager = centralManager
         self.queue = queue
         self.connectionStateHandler = connectionStateHandler
         self.characteristicValueHandler = characteristicValueHandler
         super.init()
+    }
+
+    /// Hands over the central manager. Set on `queue`, so that every call from
+    /// Dart, which is queued after it, finds it there.
+    func attach(_ centralManager: CBCentralManager) {
+        queue.async { self.centralManager = centralManager }
     }
 
     // MARK: - Helpers
