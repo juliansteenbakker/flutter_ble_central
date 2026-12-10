@@ -184,7 +184,11 @@ class FlutterBleCentralPlugin : public flutter::Plugin, public flutter::StreamHa
   std::shared_ptr<std::atomic_bool> alive_ = std::make_shared<std::atomic_bool>(true);
 
   winrt::fire_and_forget EnableBluetoothAsync(
-      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+      std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  // Serves start once the radio has been looked up.
+  void StartScan(const flutter::EncodableValue& arguments,
+                 flutter::MethodResult<flutter::EncodableValue>& result);
 };
 
 }  // namespace flutter_ble_central
