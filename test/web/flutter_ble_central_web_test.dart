@@ -117,6 +117,15 @@ void main() {
     );
   });
 
+  test('connects to a device picked before the page loaded', () async {
+    await ble.connect(address: 'device-1');
+
+    expect(
+      await ble.getConnectionState('device-1'),
+      GattConnectionState.connected,
+    );
+  });
+
   test('reports a link the peripheral drops', () async {
     await pickAndConnect();
     final dropped = ble.onConnectionStateChanged.first;

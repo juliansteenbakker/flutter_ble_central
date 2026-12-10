@@ -62,7 +62,7 @@ class BleCentralWebPlatform extends BleCentralPlatform {
       case 'requestDevice':
         result = await _requestDevice(args);
       case 'connect':
-        await device().connect();
+        await (await _remembered(args['address']! as String)).connect();
         result = null;
       case 'disconnect':
         device().disconnect();
@@ -131,6 +131,26 @@ class BleCentralWebPlatform extends BleCentralPlatform {
         code: 'CONNECTION_ERROR',
         message: 'Unknown device $address; get it from requestDevice',
       ));
+
+  /// The device at [address], also when it was picked before this page
+  /// loaded and the browser lets the page have it back.
+  Future<_Device> _remembered(String address) async {
+    final bluetooth = _bluetooth;
+    if (!_devices.containsKey(address) &&
+        bluetooth != null &&
+        bluetooth.hasGetDevices) {
+      try {
+        for (final known in (await bluetooth.getDevices().toDart).toDart) {
+          if (known.id == address) {
+            _devices[address] ??= _Device(this, known);
+          }
+        }
+      } on Object {
+        // Falls through to the unknown device error.
+      }
+    }
+    return _device(address);
+  }
 
   Future<Map<String, Object?>?> _requestDevice(
     Map<Object?, Object?> args,

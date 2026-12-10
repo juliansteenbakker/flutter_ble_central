@@ -3,6 +3,7 @@
 library;
 
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 
 import 'package:web/web.dart';
 
@@ -14,6 +15,12 @@ external Bluetooth? get navigatorBluetooth;
 extension type Bluetooth._(JSObject _) implements EventTarget {
   /// Whether the device has a Bluetooth adapter the browser can use.
   external JSPromise<JSBoolean> getAvailability();
+
+  /// Whether the browser has [getDevices].
+  bool get hasGetDevices => has('getDevices');
+
+  /// The devices this origin was given before, also in earlier sessions.
+  external JSPromise<JSArray<BluetoothDevice>> getDevices();
 
   /// Shows the browser's device picker; needs a user gesture.
   external JSPromise<BluetoothDevice> requestDevice(

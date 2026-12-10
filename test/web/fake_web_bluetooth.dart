@@ -39,6 +39,9 @@ class _Bluetooth {
 
   JSPromise<JSBoolean> getAvailability() => Future.value(true.toJS).toJS;
 
+  JSPromise<JSArray<JSObject>> getDevices() =>
+      Future.value([_fake.device.js].toJS).toJS;
+
   JSPromise<JSObject> requestDevice(JSObject options) {
     _fake.lastOptions = options;
     if (!_fake.picks) {
