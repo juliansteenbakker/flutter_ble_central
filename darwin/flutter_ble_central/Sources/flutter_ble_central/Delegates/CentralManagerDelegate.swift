@@ -46,6 +46,7 @@ final class CentralManagerDelegate: NSObject, CBCentralManagerDelegate {
     var onConnectFailed: ConnectionHandler?
     var onDisconnect: ConnectionHandler?
     var onRestore: RestoreHandler?
+    var onUnavailable: (() -> Void)?
 
     /**
      Creates a new delegate with state and discovery callbacks.
@@ -84,6 +85,10 @@ final class CentralManagerDelegate: NSObject, CBCentralManagerDelegate {
      - Parameter central: The `CBCentralManager` reporting the state change.
      */
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        // `.unknown` is only the state before the first real one arrives.
+        if central.state != .poweredOn, central.state != .unknown {
+            onUnavailable?()
+        }
         onStateChange(central.state)
     }
 

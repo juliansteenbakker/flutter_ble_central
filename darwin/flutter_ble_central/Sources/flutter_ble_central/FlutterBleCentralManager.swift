@@ -131,6 +131,9 @@ final class FlutterBleCentralManager {
         centralManagerDelegate.onRestore = { [weak self] peripherals in
             self?.gatt.restore(peripherals)
         }
+        centralManagerDelegate.onUnavailable = { [weak self] in
+            self?.gatt.handleBluetoothUnavailable()
+        }
     }
 
     /**
