@@ -49,6 +49,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
 
   final Map<String, StreamController<Object?>> _events = {};
   final Map<String, _Peripheral> _peripherals = {};
+  final Map<String, Future<void>> _connecting = {};
   final List<StreamSubscription<Object?>> _scanSubscriptions = [];
   Set<String> _scanServices = const {};
   bool _scanning = false;
@@ -92,17 +93,24 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         await _stopScan();
         result = _permissionReady;
       case 'connect':
-        await _connect(address(), args['timeout'] as int? ?? 15);
+        await _connectOnce(address(), args['timeout'] as int? ?? 15);
         result = null;
       case 'disconnect':
-        await _peripheral(address()).device.disconnect();
+        final device =
+            _peripherals[address()]?.device ?? await _device(address());
+        // Disconnect also cancels a connect that is still running.
+        if (device != null &&
+            (device.connected || _connecting.containsKey(address()))) {
+          await device.disconnect();
+        }
         result = null;
       case 'getConnectionState':
         final device = await _device(address());
         result =
             device?.connected ?? false ? _gattConnected : _gattDisconnected;
       case 'discoverServices':
-        result = await _peripheral(address()).discover();
+        result =
+            await _peripheral(address(), 'SERVICE_DISCOVERY_ERROR').discover();
       case 'readCharacteristic':
         result = await _peripheral(address()).read(
           _characteristic(args),
@@ -212,6 +220,12 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       });
       publishState();
     });
+    client.deviceRemoved.listen((device) {
+      final peripheral = _peripherals[device.address.toUpperCase()];
+      if (peripheral != null && peripheral.device.path == device.path) {
+        _forget(peripheral);
+      }
+    });
     client.adapterRemoved.listen((_) {
       _adapter = null;
       publishState();
@@ -238,12 +252,18 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
     return null;
   }
 
-  _Peripheral _peripheral(String address) =>
+  _Peripheral _peripheral(String address, [String code = 'CONNECTION_ERROR']) =>
       _peripherals[address] ??
-      (throw PlatformException(
-        code: 'CONNECTION_ERROR',
-        message: 'Device not connected',
-      ));
+      (throw PlatformException(code: code, message: 'Device not connected'));
+
+  /// Drops [peripheral], whose link is gone or whose device BlueZ removed.
+  void _forget(_Peripheral peripheral) {
+    final address = peripheral._address;
+    if (identical(_peripherals[address], peripheral)) {
+      _peripherals.remove(address);
+    }
+    peripheral.close();
+  }
 
   // Scanning
 
@@ -337,6 +357,20 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
 
   // Connections
 
+  /// BlueZ refuses a second Connect while one is running, so a second caller
+  /// waits for the first.
+  Future<void> _connectOnce(String address, int timeoutSeconds) async {
+    final pending = _connecting[address];
+    if (pending != null) return await pending;
+    final connecting = _connect(address, timeoutSeconds);
+    _connecting[address] = connecting;
+    try {
+      await connecting;
+    } finally {
+      unawaited(_connecting.remove(address));
+    }
+  }
+
   Future<void> _connect(String address, int timeoutSeconds) async {
     final timeout = Duration(seconds: timeoutSeconds);
     final device = await _device(address) ?? await _discover(address, timeout);
@@ -346,7 +380,13 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         message: 'No peripheral with that address is in range',
       );
     }
-    final peripheral = _peripherals[address] ??= _Peripheral(this, device);
+    final known = _peripherals[address];
+    if (device.connected && known != null && known.device.path == device.path) {
+      _publishState(address, _gattConnected);
+      return;
+    }
+    if (known != null) _forget(known);
+    final peripheral = _peripherals[address] = _Peripheral(this, device);
     if (device.connected) {
       _publishState(address, _gattConnected);
       return;
@@ -356,8 +396,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       await device.connect().timeout(timeout);
     } on Object catch (e) {
       _publishState(address, _gattDisconnected);
-      peripheral.close();
-      _peripherals.remove(address);
+      _forget(peripheral);
       await device.disconnect().catchError((_) {});
       throw PlatformException(code: 'CONNECTION_ERROR', message: '$e');
     }
@@ -454,7 +493,7 @@ class _Peripheral {
         'address': _address,
         'state': device.connected ? _gattConnected : _gattDisconnected,
       });
-      if (!device.connected) _dropNotifications();
+      if (!device.connected) _owner._forget(this);
     });
   }
 
@@ -465,20 +504,38 @@ class _Peripheral {
   final Map<_Key, StreamSubscription<DBusPropertiesChangedSignal>>
       _notifications = {};
   int _mtu = 23;
+  final _closed = Completer<void>();
 
   String get _address => device.address.toUpperCase();
 
+  static PlatformException _discoveryError(String message) =>
+      PlatformException(code: 'SERVICE_DISCOVERY_ERROR', message: message);
+
   Future<List<Object?>> discover() async {
     if (!device.servicesResolved) {
-      await device.propertiesChanged
-          .firstWhere((_) => device.servicesResolved)
-          .timeout(const Duration(seconds: 30));
+      // Ends early when the link drops or BlueZ removes the device.
+      await Future.any([
+        device.propertiesChanged
+            .firstWhere((_) => device.servicesResolved || !device.connected),
+        _closed.future,
+      ]).timeout(
+        const Duration(seconds: 30),
+        onTimeout: () => throw _discoveryError('Service discovery timed out'),
+      );
+      if (_closed.isCompleted || !device.servicesResolved) {
+        throw _discoveryError('Device not connected');
+      }
     }
-    final objects = await DBusRemoteObjectManager(
-      _owner._busOrThrow,
-      name: _bluez,
-      path: DBusObjectPath('/'),
-    ).getManagedObjects();
+    final Map<DBusObjectPath, Map<String, Map<String, DBusValue>>> objects;
+    try {
+      objects = await DBusRemoteObjectManager(
+        _owner._busOrThrow,
+        name: _bluez,
+        path: DBusObjectPath('/'),
+      ).getManagedObjects();
+    } on DBusMethodResponseException catch (e) {
+      throw _discoveryError('$e');
+    }
 
     String? text(DBusObjectPath path, String interface, String name) =>
         switch (objects[path]?[interface]?[name]) {
@@ -498,13 +555,15 @@ class _Peripheral {
           path.value,
     };
     final devicePath = objects.keys
-        .firstWhere(
+        .where(
           (path) =>
               text(path, _deviceInterface, 'Address')?.toUpperCase() ==
                   _address &&
               adapters.contains(text(path, _deviceInterface, 'Adapter')),
         )
-        .value;
+        .firstOrNull
+        ?.value;
+    if (devicePath == null) throw _discoveryError('Device not found');
 
     final paths = <_Key, DBusObjectPath>{};
     final services = <Object?>[];
@@ -697,6 +756,7 @@ class _Peripheral {
   }
 
   void close() {
+    if (!_closed.isCompleted) _closed.complete();
     _dropNotifications();
     unawaited(_connection.cancel());
   }

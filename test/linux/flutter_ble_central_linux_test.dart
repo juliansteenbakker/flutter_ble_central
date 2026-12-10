@@ -145,6 +145,68 @@ void main() {
     expect((await dropped).state, GattConnectionState.disconnected);
   });
 
+  test('connects again after the link drops', () async {
+    await connected();
+    var dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+
+    await connected();
+    expect(await ble.discoverServices(_address), hasLength(1));
+    dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+  });
+
+  test('connects again after BlueZ removes the device', () async {
+    await connected();
+    var dropped = ble.onConnectionStateChanged.first;
+    await bluez.removeDevice(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+
+    await connected();
+    expect(await ble.discoverServices(_address), hasLength(1));
+    dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+  });
+
+  test('lets a second connect wait for the first', () async {
+    // Seen once, so neither connect has to scan.
+    final seen = ble.onScanResult.first;
+    await ble.start();
+    await seen;
+    await ble.stop();
+    bluez.connectDelay = const Duration(milliseconds: 200);
+
+    final up = ble.onConnectionStateChanged
+        .firstWhere((e) => e.state == GattConnectionState.connected);
+    await Future.wait([
+      ble.connect(address: _address),
+      ble.connect(address: _address),
+    ]);
+
+    await up.timeout(const Duration(seconds: 5));
+    expect(await ble.discoverServices(_address), hasLength(1));
+  });
+
+  test('fails service discovery without a link', () async {
+    final failed = throwsA(
+      isA<PlatformException>()
+          .having((e) => e.code, 'code', 'SERVICE_DISCOVERY_ERROR'),
+    );
+    await expectLater(ble.discoverServices(_address), failed);
+
+    bluez.resolveServices = false;
+    await connected();
+    final discovery = expectLater(
+      ble.discoverServices(_address).timeout(const Duration(seconds: 5)),
+      failed,
+    );
+    await bluez.dropLink(_address);
+    await discovery;
+  });
+
   test('pairs and forgets a peripheral', () async {
     await connected();
     final bonds = ble.onBondStateChanged.map((e) => e.state).take(3).toList();

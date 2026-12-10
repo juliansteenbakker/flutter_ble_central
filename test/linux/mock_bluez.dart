@@ -49,6 +49,12 @@ class MockBlueZ {
   /// Whether discovery is on.
   bool get discovering => _adapter._discovering;
 
+  /// How long a connect takes; BlueZ refuses another one meanwhile.
+  Duration connectDelay = Duration.zero;
+
+  /// Whether a connect resolves the services too.
+  bool resolveServices = true;
+
   /// A client on the mock's bus.
   DBusClient connect() {
     final client = DBusClient(_address);
@@ -59,6 +65,11 @@ class MockBlueZ {
   /// Drops the link to [address], as if the peripheral went away.
   Future<void> dropLink(String address) =>
       _adapter._devices[address]!._disconnect();
+
+  /// Removes the device object of [address], as BlueZ does with a device it
+  /// has not seen for a while. Discovery finds it again as a new object.
+  Future<void> removeDevice(String address) =>
+      _adapter._remove(_adapter._devices[address]!);
 
   /// Stops the mock and every client from [connect].
   Future<void> close() async {
@@ -123,15 +134,17 @@ class _Adapter extends DBusObject {
       case 'RemoveDevice':
         final path = call.values[0] as DBusObjectPath;
         final device = _devices.values.where((d) => d.path == path).firstOrNull;
-        if (device != null) {
-          await device._disconnect();
-          _devices.remove(device._address);
-          await _mock._client.unregisterObject(device);
-        }
+        if (device != null) await _remove(device);
         return DBusMethodSuccessResponse();
       default:
         return DBusMethodErrorResponse.unknownMethod();
     }
+  }
+
+  Future<void> _remove(_Device device) async {
+    await device._disconnect();
+    _devices.remove(device._address);
+    await _mock._client.unregisterObject(device);
   }
 }
 
@@ -146,6 +159,8 @@ class _Device extends DBusObject {
   final _Adapter _adapter;
   final String _address;
   bool _connected = false;
+  bool _connecting = false;
+  bool _resolved = false;
   bool _paired = false;
   final List<DBusObject> _gatt = [];
 
@@ -165,7 +180,7 @@ class _Device extends DBusObject {
             },
           ),
           'Connected': DBusBoolean(_connected),
-          'ServicesResolved': DBusBoolean(_connected),
+          'ServicesResolved': DBusBoolean(_resolved),
           'Paired': DBusBoolean(_paired),
           'RSSI': const DBusInt16(-42),
         },
@@ -178,7 +193,15 @@ class _Device extends DBusObject {
     }
     switch (call.name) {
       case 'Connect':
-        if (!_connected) await _connect();
+        if (_connecting) {
+          return DBusMethodErrorResponse('org.bluez.Error.InProgress');
+        }
+        if (!_connected) {
+          _connecting = true;
+          await Future<void>.delayed(_adapter._mock.connectDelay);
+          _connecting = false;
+          await _connect();
+        }
         return DBusMethodSuccessResponse();
       case 'Disconnect':
         await _disconnect();
@@ -221,11 +244,12 @@ class _Device extends DBusObject {
       await client.registerObject(object);
     }
     _connected = true;
+    _resolved = _adapter._mock.resolveServices;
     await emitPropertiesChanged(
       _deviceInterface,
       changedProperties: {
         'Connected': const DBusBoolean(true),
-        'ServicesResolved': const DBusBoolean(true),
+        'ServicesResolved': DBusBoolean(_resolved),
       },
     );
   }
@@ -233,6 +257,7 @@ class _Device extends DBusObject {
   Future<void> _disconnect() async {
     if (!_connected) return;
     _connected = false;
+    _resolved = false;
     for (final object in _gatt.reversed) {
       await client!.unregisterObject(object);
     }
