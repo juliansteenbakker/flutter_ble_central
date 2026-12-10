@@ -1,6 +1,7 @@
 #include "gatt_connection_manager.h"
 
 #include <array>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -289,6 +290,11 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
                                                       MethodResult result) {
   auto lifetime = alive_;
   auto key = std::to_string(address);
+  // The entry this call made, so the failure path tears down only that one,
+  // and whether Dart has its answer already.
+  uint32_t token = 0;
+  auto answered = false;
+  std::optional<std::string> failure;
 
   try {
     if (Find(key)) {
@@ -325,7 +331,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     Connection connection;
     connection.device = device;
     connection.session = session;
-    connection.token = ++next_token_;
+    connection.token = token = ++next_token_;
     connection.state = ConnectionState::Disconnected;
 
     // Windows negotiates the MTU on its own after the link comes up; this is
@@ -348,6 +354,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     connections_[key] = std::move(connection);
     if (negotiated > 23) PublishMtu(key, negotiated);
 
+    answered = true;
     result->Success();
 
     // Report where the link already is. A peripheral another app is talking to
@@ -363,7 +370,6 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // exists; the radio does not reach out until something asks the peripheral
     // for its database. Without this a connect to an unpaired peripheral sits
     // in connecting until it times out, and the peripheral never sees it.
-    auto token = connections_[key].token;
     co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
     co_await ui_thread_;
     if (!lifetime->load()) co_return;
@@ -378,11 +384,30 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
       PublishState(key, ConnectionState::Connected);
     }
   } catch (const winrt::hresult_error& error) {
-    Close(key);
-    result->Error("CONNECTION_ERROR", winrt::to_string(error.message()));
+    failure = winrt::to_string(error.message());
   } catch (...) {
-    Close(key);
-    result->Error("CONNECTION_ERROR", "Failed to connect");
+    failure = "Failed to connect";
+  }
+  if (!failure) co_return;
+
+  try {
+    // The exception may have surfaced on the thread pool.
+    co_await ui_thread_;
+    if (!lifetime->load()) co_return;
+
+    // A disconnect and a new connect may have replaced this call's entry while
+    // it waited on the peripheral; that one is not this call's to tear down.
+    auto* connection = Find(key);
+    auto ours = token != 0 && connection && connection->token == token;
+    if (ours) Close(key);
+    if (!answered) {
+      result->Error("CONNECTION_ERROR", *failure);
+    } else if (ours && on_state_) {
+      // Dart already has its answer, so the failure goes out as a state.
+      on_state_(key, ConnectionState::Disconnected);
+    }
+  } catch (...) {
+    // An exception leaving here would take the process with it.
   }
 }
 
