@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
@@ -77,6 +78,9 @@ class FakeDevice {
   final _Listeners _listeners = _Listeners();
   bool _connected = false;
 
+  /// Whether connecting succeeds; false leaves it pending for ever.
+  bool connects = true;
+
   late final JSObject js = createJSInteropWrapper(this);
   late final JSObject _server = createJSInteropWrapper(_Server(this));
   late final _Characteristic _echo = _Characteristic();
@@ -109,6 +113,7 @@ class _Server {
   bool get connected => _device._connected;
 
   JSPromise<JSObject> connect() {
+    if (!_device.connects) return Completer<JSObject>().future.toJS;
     _device._connected = true;
     return Future.value(_device._server).toJS;
   }

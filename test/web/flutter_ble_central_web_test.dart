@@ -117,6 +117,72 @@ void main() {
     );
   });
 
+  test('gives up connecting after the timeout', () async {
+    final device = await ble.requestDevice(services: ['ffe0']);
+    bluetooth.device.connects = false;
+    final states =
+        ble.onConnectionStateChanged.map((e) => e.state).take(2).toList();
+
+    await expectLater(
+      ble.connect(address: device!.address, timeout: 1),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+      ),
+    );
+    expect(
+      await states,
+      [GattConnectionState.connecting, GattConnectionState.disconnected],
+    );
+  });
+
+  test('reports an undiscovered attribute with the code of the operation',
+      () async {
+    final device = await ble.requestDevice(services: ['ffe0']);
+    await ble.connect(address: device!.address);
+    final address = device.address;
+
+    Matcher code(String code) =>
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+
+    await expectLater(
+      ble.readCharacteristic(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+      ),
+      code('READ_ERROR'),
+    );
+    await expectLater(
+      ble.setCharacteristicNotification(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        enable: true,
+      ),
+      code('NOTIFICATION_ERROR'),
+    );
+    await expectLater(
+      ble.readDescriptor(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        descriptorUuid: '2901',
+      ),
+      code('READ_DESCRIPTOR_ERROR'),
+    );
+    await expectLater(
+      ble.writeDescriptor(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        descriptorUuid: '2901',
+        value: Uint8List(1),
+      ),
+      code('WRITE_DESCRIPTOR_ERROR'),
+    );
+  });
+
   test('reports a link the peripheral drops', () async {
     await pickAndConnect();
     final dropped = ble.onConnectionStateChanged.first;
