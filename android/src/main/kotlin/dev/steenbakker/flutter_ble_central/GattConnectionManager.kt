@@ -994,14 +994,16 @@ class GattConnectionManager(
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // Validate PHY values (LE_1M=1, LE_2M=2, LE_CODED=3)
-            val validPhyValues = listOf(
-                BluetoothDevice.PHY_LE_1M,
-                BluetoothDevice.PHY_LE_2M,
-                BluetoothDevice.PHY_LE_CODED
+            // Dart sends the PHY_LE_* values, but setPreferredPhy takes PHY_LE_*_MASK bits
+            val phyMasks = mapOf(
+                BluetoothDevice.PHY_LE_1M to BluetoothDevice.PHY_LE_1M_MASK,
+                BluetoothDevice.PHY_LE_2M to BluetoothDevice.PHY_LE_2M_MASK,
+                BluetoothDevice.PHY_LE_CODED to BluetoothDevice.PHY_LE_CODED_MASK
             )
+            val txPhyMask = phyMasks[txPhy]
+            val rxPhyMask = phyMasks[rxPhy]
 
-            if (txPhy !in validPhyValues || rxPhy !in validPhyValues) {
+            if (txPhyMask == null || rxPhyMask == null) {
                 onError("Invalid PHY value. Must be 1 (LE_1M), 2 (LE_2M), or 3 (LE_CODED)")
                 return
             }
@@ -1018,7 +1020,7 @@ class GattConnectionManager(
                 return
             }
 
-            gatt.setPreferredPhy(txPhy, rxPhy, phyOptions)
+            gatt.setPreferredPhy(txPhyMask, rxPhyMask, phyOptions)
             // Result will be delivered via onPhyUpdate callback
             onComplete()
         } else {
