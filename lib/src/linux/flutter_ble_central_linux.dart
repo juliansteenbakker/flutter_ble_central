@@ -51,7 +51,12 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
   final Map<String, _Peripheral> _peripherals = {};
   final List<StreamSubscription<Object?>> _scanSubscriptions = [];
   Set<String> _scanServices = const {};
+
+  // Discovery is shared by the app's scan and the scans connect runs to find
+  // a peripheral, and stops when neither needs it.
   bool _scanning = false;
+  int _lookups = 0;
+  bool _discovering = false;
 
   @override
   Stream<Object?> events(String name) => _controller(name).stream;
@@ -201,15 +206,21 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       );
     }
 
-    for (final adapter in client.adapters) {
+    void watch(BlueZAdapter adapter) {
       adapter.propertiesChanged.listen((changed) {
         if (changed.contains('Powered')) publishState();
+        // Powering off, for one, ends discovery without asking.
+        if (changed.contains('Discovering') &&
+            !adapter.discovering &&
+            adapter.address == _adapter?.address) {
+          _discovering = false;
+        }
       });
     }
+
+    client.adapters.forEach(watch);
     client.adapterAdded.listen((adapter) {
-      adapter.propertiesChanged.listen((changed) {
-        if (changed.contains('Powered')) publishState();
-      });
+      watch(adapter);
       publishState();
     });
     client.adapterRemoved.listen((_) {
@@ -281,7 +292,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         transport: 'le',
         duplicateData: true,
       );
-      await adapter.startDiscovery();
+      await _startDiscovery(adapter);
     } on Object {
       await _stopScan();
       rethrow;
@@ -332,6 +343,27 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
     _scanSubscriptions.clear();
     if (!_scanning) return;
     _scanning = false;
+    if (_lookups > 0) {
+      // A connect still looking for its peripheral needs the app's filter
+      // gone.
+      await _adapter?.setDiscoveryFilter(transport: 'le').catchError((_) {});
+    }
+    await _releaseDiscovery();
+  }
+
+  Future<void> _startDiscovery(BlueZAdapter adapter) async {
+    if (_discovering) return;
+    try {
+      await adapter.startDiscovery();
+    } on BlueZInProgressException {
+      // This client's discovery is already running.
+    }
+    _discovering = true;
+  }
+
+  Future<void> _releaseDiscovery() async {
+    if (_scanning || _lookups > 0) return;
+    _discovering = false;
     await _adapter?.stopDiscovery().catchError((_) {});
   }
 
@@ -377,17 +409,15 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         .cast<BlueZDevice?>()
         .first
         .timeout(timeout, onTimeout: () => null);
-    // A scan the app started is already running, with its own filter.
-    if (_scanning) {
-      final device = await found;
-      return device;
-    }
-    await adapter.setDiscoveryFilter(transport: 'le');
-    await adapter.startDiscovery();
+    _lookups++;
     try {
+      // A scan the app started keeps its own filter.
+      if (!_scanning) await adapter.setDiscoveryFilter(transport: 'le');
+      await _startDiscovery(adapter);
       return await found ?? await _device(address);
     } finally {
-      await adapter.stopDiscovery().catchError((_) {});
+      _lookups--;
+      await _releaseDiscovery();
     }
   }
 

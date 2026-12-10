@@ -56,6 +56,9 @@ class MockBlueZ {
     return client;
   }
 
+  /// Ends discovery without being asked, as powering off does.
+  Future<void> interruptDiscovery() => _adapter._setDiscovering(false);
+
   /// Drops the link to [address], as if the peripheral went away.
   Future<void> dropLink(String address) =>
       _adapter._devices[address]!._disconnect();
@@ -100,7 +103,7 @@ class _Adapter extends DBusObject {
         if (_discovering) {
           return DBusMethodErrorResponse('org.bluez.Error.InProgress');
         }
-        _discovering = true;
+        await _setDiscovering(true);
         for (final address in _peripherals) {
           final known = _devices[address];
           if (known == null) {
@@ -118,7 +121,7 @@ class _Adapter extends DBusObject {
         if (!_discovering) {
           return DBusMethodErrorResponse('org.bluez.Error.Failed');
         }
-        _discovering = false;
+        await _setDiscovering(false);
         return DBusMethodSuccessResponse();
       case 'RemoveDevice':
         final path = call.values[0] as DBusObjectPath;
@@ -132,6 +135,14 @@ class _Adapter extends DBusObject {
       default:
         return DBusMethodErrorResponse.unknownMethod();
     }
+  }
+
+  Future<void> _setDiscovering(bool value) async {
+    _discovering = value;
+    await emitPropertiesChanged(
+      _adapterInterface,
+      changedProperties: {'Discovering': DBusBoolean(value)},
+    );
   }
 }
 

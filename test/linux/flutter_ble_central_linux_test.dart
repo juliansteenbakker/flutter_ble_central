@@ -68,6 +68,51 @@ void main() {
     expect(bluez.discovering, isFalse);
   });
 
+  group('shares discovery between a scan and a connect', () {
+    const missing = 'C0:FF:EE:00:00:99';
+    final notFound = throwsA(
+      isA<PlatformException>()
+          .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+    );
+
+    test('when the scan starts during the connect', () async {
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(await ble.start(), CentralBluetoothState.ready);
+      await connect;
+
+      expect(bluez.discovering, isTrue);
+      await ble.stop();
+      expect(bluez.discovering, isFalse);
+    });
+
+    test('when the connect starts during the scan', () async {
+      await ble.start();
+      await expectLater(ble.connect(address: missing, timeout: 1), notFound);
+
+      expect(bluez.discovering, isTrue);
+      await ble.stop();
+      expect(bluez.discovering, isFalse);
+    });
+
+    test('after the adapter ended it', () async {
+      await ble.start();
+      await bluez.interruptDiscovery();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(bluez.discovering, isTrue);
+      await connect;
+    });
+  });
+
   test('connects to a peripheral it has not seen and discovers it', () async {
     final mtu = ble.onMtuChanged.first;
     await connected();
