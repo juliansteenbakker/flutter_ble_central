@@ -203,19 +203,21 @@ class GattConnectionManager(
     }
 
     /**
-     * Drops everything held for a connection that is gone.
+     * Drops everything held for a connection that is gone, failing the calls
+     * still waiting on it since their callbacks will not come anymore.
      */
     private fun forget(address: String) {
         gattConnections.remove(address)
         discoveredServices.remove(address)
-        serviceDiscoveryCallbacks.remove(address)
-        // Remove all characteristic and descriptor callbacks for this address (efficient pattern)
+        // Reads are failed by the operation queue when they time out.
         characteristicReadCallbacks.entries.removeIf { it.key.startsWith("$address:") }
         descriptorReadCallbacks.entries.removeIf { it.key.startsWith("$address:") }
-        rssiCallbacks.remove(address)
-        mtuCallbacks.remove(address)
-        phyReadCallbacks.remove(address)
-        reliableWriteCallbacks.remove(address)
+        val reason = "Device disconnected"
+        serviceDiscoveryCallbacks.remove(address)?.second?.invoke(reason)
+        rssiCallbacks.remove(address)?.second?.invoke(reason)
+        mtuCallbacks.remove(address)?.second?.invoke(reason)
+        phyReadCallbacks.remove(address)?.second?.invoke(reason)
+        reliableWriteCallbacks.remove(address)?.second?.invoke(reason)
         connectionTimeouts[address]?.let { handler.removeCallbacks(it) }
         connectionTimeouts.remove(address)
     }
@@ -255,7 +257,10 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        serviceDiscoveryCallbacks[address] = Pair(onComplete, onError)
+        if (serviceDiscoveryCallbacks.putIfAbsent(address, Pair(onComplete, onError)) != null) {
+            onError("Service discovery already in progress")
+            return
+        }
 
         // Trigger discovery
         if (!gatt.discoverServices()) {
@@ -532,7 +537,10 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        rssiCallbacks[address] = Pair(onComplete, onError)
+        if (rssiCallbacks.putIfAbsent(address, Pair(onComplete, onError)) != null) {
+            onError("RSSI read already in progress")
+            return
+        }
 
         if (!gatt.readRemoteRssi()) {
             rssiCallbacks.remove(address)
@@ -553,7 +561,10 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        mtuCallbacks[address] = Pair(onComplete, onError)
+        if (mtuCallbacks.putIfAbsent(address, Pair(onComplete, onError)) != null) {
+            onError("MTU request already in progress")
+            return
+        }
 
         if (!gatt.requestMtu(mtu)) {
             mtuCallbacks.remove(address)
@@ -1039,7 +1050,10 @@ class GattConnectionManager(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             // Store callbacks for later invocation
-            phyReadCallbacks[address] = Pair(onComplete, onError)
+            if (phyReadCallbacks.putIfAbsent(address, Pair(onComplete, onError)) != null) {
+                onError("PHY read already in progress")
+                return
+            }
             gatt.readPhy()
             // Result will be delivered via onPhyRead callback
         } else {
@@ -1078,7 +1092,10 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        reliableWriteCallbacks[address] = Pair(onComplete, onError)
+        if (reliableWriteCallbacks.putIfAbsent(address, Pair(onComplete, onError)) != null) {
+            onError("Reliable write already in progress")
+            return
+        }
 
         if (!gatt.executeReliableWrite()) {
             reliableWriteCallbacks.remove(address)
