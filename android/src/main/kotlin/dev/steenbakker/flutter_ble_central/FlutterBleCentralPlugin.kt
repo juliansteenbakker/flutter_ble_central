@@ -251,7 +251,17 @@ class FlutterBleCentralPlugin :
     }
 
     val manager = flutterBleCentralManager!!
-    val onReady = { startScan(call, result) }
+    // This can run from a permission or enable dialog's result, where an
+    // exception would crash the app instead of reaching Flutter.
+    val onReady = {
+      try {
+        startScan(call, result)
+      } catch (e: IllegalArgumentException) {
+        safeResult(result) { result.error("INVALID_ARGUMENTS", e.message, null) }
+      } catch (e: Exception) {
+        safeResult(result) { result.error("startScan", e.message, null) }
+      }
+    }
     val onError = { state: CentralBluetoothState ->
       safeResult(result) { result.success(state.ordinal) }
     }
