@@ -263,8 +263,8 @@ ConnectionState GattConnectionManager::GetConnectionState(
 }
 
 winrt::fire_and_forget GattConnectionManager::OnConnectionStatusChanged(
-    BluetoothLEDevice sender, IInspectable) {
-  auto lifetime = alive_;
+    BluetoothLEDevice sender, std::shared_ptr<std::atomic_bool> lifetime,
+    winrt::apartment_context ui_thread) {
   auto connected = false;
   std::string key;
   try {
@@ -275,7 +275,7 @@ winrt::fire_and_forget GattConnectionManager::OnConnectionStatusChanged(
   }
 
   try {
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
     if (!Find(key)) co_return;
     PublishState(key, connected ? ConnectionState::Connected
@@ -288,6 +288,7 @@ winrt::fire_and_forget GattConnectionManager::OnConnectionStatusChanged(
 winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
                                                       MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -300,7 +301,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // session open with MaintainConnection is what brings the link up, and the
     // radio reports it through ConnectionStatusChanged.
     auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (!device) {
@@ -310,7 +311,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     }
 
     auto session = co_await GattSession::FromDeviceIdAsync(device.BluetoothDeviceId());
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // Another connect landed while this one was in flight. The session opened
@@ -332,13 +333,20 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // the only way to hear about it. Subscribed before the link is asked for,
     // so the negotiation cannot slip past.
     connection.max_pdu_size_token = session.MaxPduSizeChanged(
-        [this, lifetime, key](GattSession const& sender,
+        [this, lifetime, ui_thread, key](GattSession const& sender,
                               winrt::Windows::Foundation::IInspectable const&) {
           if (!lifetime->load()) return;
-          PublishMtu(key, static_cast<int>(sender.MaxPduSize()));
+          PublishMtu(lifetime, ui_thread, key,
+                     static_cast<int>(sender.MaxPduSize()));
         });
+    // Handed the lifetime flag and the apartment rather than reading them off
+    // `this`, which may be gone by the time an event arrives.
     connection.connection_status_token = device.ConnectionStatusChanged(
-        {this, &GattConnectionManager::OnConnectionStatusChanged});
+        [this, lifetime, ui_thread](BluetoothLEDevice const& sender,
+                                    IInspectable const&) {
+          if (!lifetime->load()) return;
+          OnConnectionStatusChanged(sender, lifetime, ui_thread);
+        });
     // MaintainConnection is what brings the link up; it does not do so at once,
     // and the radio reports the result through ConnectionStatusChanged.
     session.MaintainConnection(true);
@@ -346,7 +354,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     auto negotiated = static_cast<int>(session.MaxPduSize());
     connection.mtu_settled = negotiated > 23;
     connections_[key] = std::move(connection);
-    if (negotiated > 23) PublishMtu(key, negotiated);
+    if (negotiated > 23) PublishMtu(lifetime, ui_thread, key, negotiated);
 
     result->Success();
 
@@ -365,7 +373,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // in connecting until it times out, and the peripheral never sees it.
     auto token = connections_[key].token;
     co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // Closed, or reconnected under the same address, while the request was out.
@@ -405,6 +413,7 @@ winrt::fire_and_forget GattConnectionManager::Disconnect(uint64_t address,
 winrt::fire_and_forget GattConnectionManager::DiscoverServices(
     uint64_t address, MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -420,7 +429,7 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
     // it is read again rather than answered from the pairing store.
     auto services_result =
         co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (services_result.Status() != GattCommunicationStatus::Success) {
@@ -438,7 +447,7 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
 
       auto characteristics_result =
           co_await service.GetCharacteristicsAsync(BluetoothCacheMode::Uncached);
-      co_await ui_thread_;
+      co_await ui_thread;
       if (!lifetime->load()) co_return;
 
       // A service that refuses to be read is reported without its
@@ -455,7 +464,7 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
           EncodableList serialized_descriptors;
           auto descriptors_result = co_await characteristic.GetDescriptorsAsync(
               BluetoothCacheMode::Uncached);
-          co_await ui_thread_;
+          co_await ui_thread;
           if (!lifetime->load()) co_return;
 
           if (descriptors_result.Status() == GattCommunicationStatus::Success) {
@@ -531,6 +540,7 @@ winrt::fire_and_forget GattConnectionManager::ReadCharacteristic(
     uint64_t address, winrt::guid service_uuid, winrt::guid characteristic_uuid,
     MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -554,7 +564,7 @@ winrt::fire_and_forget GattConnectionManager::ReadCharacteristic(
                      : std::vector<uint8_t>{};
     auto status = read.Status();
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (status != GattCommunicationStatus::Success) {
@@ -573,6 +583,7 @@ winrt::fire_and_forget GattConnectionManager::WriteCharacteristic(
     uint64_t address, winrt::guid service_uuid, winrt::guid characteristic_uuid,
     std::vector<uint8_t> value, bool without_response, MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -602,7 +613,7 @@ winrt::fire_and_forget GattConnectionManager::WriteCharacteristic(
         co_await characteristic.WriteValueWithResultAsync(ToBuffer(value), option);
     auto status = write.Status();
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (status != GattCommunicationStatus::Success) {
@@ -621,6 +632,7 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
     uint64_t address, winrt::guid service_uuid, winrt::guid characteristic_uuid,
     bool enable, MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
   auto characteristic_key = CharacteristicKey(service_uuid, characteristic_uuid);
 
@@ -658,7 +670,7 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
                 descriptor_value);
     auto status = written.Status();
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (status != GattCommunicationStatus::Success) {
@@ -681,10 +693,12 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
         // notification still on the thread pool after teardown returns without
         // touching the manager at all.
         auto token = characteristic.ValueChanged(
-            [this, lifetime, key, service_uuid_string, characteristic_uuid_string](
+            [this, lifetime, ui_thread, key, service_uuid_string,
+             characteristic_uuid_string](
                 GattCharacteristic const&, GattValueChangedEventArgs const& args) {
               if (!lifetime->load()) return;
-              PublishValue(key, service_uuid_string, characteristic_uuid_string,
+              PublishValue(lifetime, ui_thread, key, service_uuid_string,
+                           characteristic_uuid_string,
                            ToBytes(args.CharacteristicValue()));
             });
         connection->value_tokens[characteristic_key] = token;
@@ -703,11 +717,12 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
 }
 
 winrt::fire_and_forget GattConnectionManager::PublishValue(
-    std::string address, std::string service_uuid,
-    std::string characteristic_uuid, std::vector<uint8_t> value) {
-  auto lifetime = alive_;
+    std::shared_ptr<std::atomic_bool> lifetime,
+    winrt::apartment_context ui_thread, std::string address,
+    std::string service_uuid, std::string characteristic_uuid,
+    std::vector<uint8_t> value) {
   try {
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
     if (on_value_) on_value_(address, service_uuid, characteristic_uuid, value);
   } catch (...) {
@@ -715,11 +730,11 @@ winrt::fire_and_forget GattConnectionManager::PublishValue(
   }
 }
 
-winrt::fire_and_forget GattConnectionManager::PublishMtu(std::string address,
-                                                        int mtu) {
-  auto lifetime = alive_;
+winrt::fire_and_forget GattConnectionManager::PublishMtu(
+    std::shared_ptr<std::atomic_bool> lifetime,
+    winrt::apartment_context ui_thread, std::string address, int mtu) {
   try {
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
     if (auto* connection = Find(address)) connection->mtu_settled = true;
     if (on_mtu_) on_mtu_(address, mtu);
@@ -732,6 +747,7 @@ winrt::fire_and_forget GattConnectionManager::ReadDescriptor(
     uint64_t address, winrt::guid service_uuid, winrt::guid characteristic_uuid,
     winrt::guid descriptor_uuid, MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -745,7 +761,7 @@ winrt::fire_and_forget GattConnectionManager::ReadDescriptor(
 
     auto descriptors = co_await characteristic.GetDescriptorsForUuidAsync(
         descriptor_uuid, BluetoothCacheMode::Uncached);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (descriptors.Status() != GattCommunicationStatus::Success ||
@@ -761,7 +777,7 @@ winrt::fire_and_forget GattConnectionManager::ReadDescriptor(
                      ? ToBytes(read.Value())
                      : std::vector<uint8_t>{};
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (status != GattCommunicationStatus::Success) {
@@ -781,6 +797,7 @@ winrt::fire_and_forget GattConnectionManager::WriteDescriptor(
     winrt::guid descriptor_uuid, std::vector<uint8_t> value,
     MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -794,7 +811,7 @@ winrt::fire_and_forget GattConnectionManager::WriteDescriptor(
 
     auto descriptors = co_await characteristic.GetDescriptorsForUuidAsync(
         descriptor_uuid, BluetoothCacheMode::Uncached);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (descriptors.Status() != GattCommunicationStatus::Success ||
@@ -807,7 +824,7 @@ winrt::fire_and_forget GattConnectionManager::WriteDescriptor(
         ToBuffer(value));
     auto status = written.Status();
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (status != GattCommunicationStatus::Success) {
@@ -825,6 +842,7 @@ winrt::fire_and_forget GattConnectionManager::WriteDescriptor(
 winrt::fire_and_forget GattConnectionManager::CreateBond(uint64_t address,
                                                          MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
   // The result is answered before the ceremony starts, so a failure after that
   // point goes out on the bond stream instead. Tracked, since a failure before
@@ -833,7 +851,7 @@ winrt::fire_and_forget GattConnectionManager::CreateBond(uint64_t address,
 
   try {
     auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (!device) {
@@ -842,7 +860,7 @@ winrt::fire_and_forget GattConnectionManager::CreateBond(uint64_t address,
     }
 
     auto information = co_await DeviceInformation::CreateFromIdAsync(device.DeviceId());
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     auto pairing = information.Pairing();
@@ -875,7 +893,7 @@ winrt::fire_and_forget GattConnectionManager::CreateBond(uint64_t address,
     custom.PairingRequested(token);
     auto status = paired.Status();
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     auto bonded = status == DevicePairingResultStatus::Paired ||
@@ -890,11 +908,12 @@ winrt::fire_and_forget GattConnectionManager::CreateBond(uint64_t address,
 winrt::fire_and_forget GattConnectionManager::RemoveBond(uint64_t address,
                                                          MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
     auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (!device) {
@@ -906,7 +925,7 @@ winrt::fire_and_forget GattConnectionManager::RemoveBond(uint64_t address,
     auto unpaired = co_await information.Pairing().UnpairAsync();
     auto status = unpaired.Status();
 
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (status != DeviceUnpairingResultStatus::Unpaired &&
@@ -926,10 +945,11 @@ winrt::fire_and_forget GattConnectionManager::RemoveBond(uint64_t address,
 winrt::fire_and_forget GattConnectionManager::GetBondState(
     uint64_t address, MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
 
   try {
     auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // A peripheral Windows has never seen cannot be paired with it.
@@ -947,6 +967,7 @@ winrt::fire_and_forget GattConnectionManager::GetBondState(
 winrt::fire_and_forget GattConnectionManager::RequestMtu(uint64_t address,
                                                          MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
 
   try {
@@ -964,7 +985,7 @@ winrt::fire_and_forget GattConnectionManager::RequestMtu(uint64_t address,
     for (int i = 0; i < 10 && !connection->mtu_settled && session.MaxPduSize() <= 23;
          i++) {
       co_await winrt::resume_after(std::chrono::milliseconds(100));
-      co_await ui_thread_;
+      co_await ui_thread;
       if (!lifetime->load()) co_return;
       // A reconnect while waiting replaces the session this one reads.
       connection = Find(key);
