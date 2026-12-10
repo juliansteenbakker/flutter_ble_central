@@ -13,7 +13,6 @@ const _characteristicInterface = 'org.bluez.GattCharacteristic1';
 const _descriptorInterface = 'org.bluez.GattDescriptor1';
 
 // Values of the Dart enums that cross the channel.
-const _stateUnknown = 0;
 const _stateUnsupported = 1;
 const _statePoweredOff = 3;
 const _stateIdle = 4;
@@ -54,7 +53,18 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
   bool _scanning = false;
 
   @override
-  Stream<Object?> events(String name) => _controller(name).stream;
+  Stream<Object?> events(String name) {
+    final controller = _controller(name);
+    if (name == 'ble_state_changed') {
+      // A listener asks nothing, so it is told the state when it arrives.
+      controller.onListen ??= () => unawaited(
+            _tryAdapter().then(
+              (adapter) => _publish(name, _stateOf(adapter)),
+            ),
+          );
+    }
+    return controller.stream;
+  }
 
   StreamController<Object?> _controller(String name) =>
       _events.putIfAbsent(name, StreamController<Object?>.broadcast);
@@ -158,8 +168,21 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
     final client = _client;
     if (client != null) return Future.value(client);
     return _opening ??= () async {
-      final client = BlueZClient(bus: _bus ??= DBusClient.system());
-      await client.connect();
+      final ownBus = _bus == null;
+      final bus = _bus ??= DBusClient.system();
+      final client = BlueZClient(bus: bus);
+      try {
+        await client.connect();
+      } on Object {
+        // Not cached, so the next call tries again.
+        _opening = null;
+        await client.close();
+        if (ownBus) {
+          _bus = null;
+          await bus.close();
+        }
+        rethrow;
+      }
       _watchAdapters(client);
       return _client = client;
     }();
@@ -187,18 +210,17 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         message: 'No Bluetooth adapter found',
       ));
 
+  static int _stateOf(BlueZAdapter? adapter) => adapter == null
+      ? _stateUnsupported
+      : adapter.powered
+          ? _stateIdle
+          : _statePoweredOff;
+
   void _watchAdapters(BlueZClient client) {
     void publishState() {
       final adapter =
           _adapter ?? (client.adapters.isEmpty ? null : client.adapters.first);
-      _publish(
-        'ble_state_changed',
-        adapter == null
-            ? _stateUnsupported
-            : adapter.powered
-                ? _stateIdle
-                : _statePoweredOff,
-      );
+      _publish('ble_state_changed', _stateOf(adapter));
     }
 
     for (final adapter in client.adapters) {
@@ -216,14 +238,6 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       _adapter = null;
       publishState();
     });
-    // A listener that arrives later asks nothing, so it is told now.
-    _controller('ble_state_changed').onListen = () {
-      _publish(
-        'ble_state_changed',
-        client.adapters.isEmpty ? _stateUnknown : _stateIdle,
-      );
-      publishState();
-    };
   }
 
   Future<BlueZDevice?> _device(String address) async {
