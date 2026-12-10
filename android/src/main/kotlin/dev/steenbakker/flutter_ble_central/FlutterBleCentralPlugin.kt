@@ -693,6 +693,8 @@ class FlutterBleCentralPlugin :
     // them, so the scan is forgotten here and a new start begins cleanly.
     if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
       dropScan()
+      // Connections end with the adapter, but their callbacks often never come.
+      if (hasBluetoothConnectPermission()) gattConnectionManager?.closeAll()
     }
     val centralState = when (state) {
       BluetoothAdapter.STATE_OFF -> CentralState.poweredOff
