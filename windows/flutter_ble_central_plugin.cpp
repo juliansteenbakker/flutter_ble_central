@@ -59,6 +59,21 @@ std::optional<int32_t> ReadInt(const EncodableMap& arguments, const char* key) {
   return std::nullopt;
 }
 
+// Windows reports an address as its decimal value, not the "AA:BB:CC:DD:EE:FF"
+// form Android and Linux use, so only digits are accepted: std::stoull alone
+// would read the "12" off "12:34:56:78:9A:BC" and stop there.
+std::optional<uint64_t> ParseAddress(const std::string& value) {
+  if (value.empty()) return std::nullopt;
+  for (char character : value) {
+    if (character < '0' || character > '9') return std::nullopt;
+  }
+  try {
+    return std::stoull(value);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
 // Accepts both the byte buffer Dart sends for a Uint8List and the list of ints
 // it falls back to.
 std::optional<std::vector<uint8_t>> ReadBytes(const EncodableMap& arguments,
@@ -485,7 +500,13 @@ void FlutterBleCentralPlugin::HandleConnectionMethod(
       result->Error("INVALID_ARGUMENTS", "address is required");
       return;
     }
-    address = std::stoull(*address_string);
+    auto parsed = ParseAddress(*address_string);
+    if (!parsed) {
+      result->Error("INVALID_ARGUMENTS",
+                    *address_string + " is not a device address");
+      return;
+    }
+    address = *parsed;
 
     if (auto uuid = ReadString(*arguments, "serviceUuid")) {
       service_uuid = ParseUuid(*uuid);
