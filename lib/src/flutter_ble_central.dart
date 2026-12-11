@@ -236,7 +236,8 @@ class FlutterBleCentral {
           ..onPause = subscription.pause
           ..onResume = subscription.resume
           ..onCancel = () {
-            listeners--;
+            // The platform tells the next first listener afresh.
+            if (--listeners == 0) last = null;
             return subscription.cancel();
           };
       },

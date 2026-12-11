@@ -621,6 +621,32 @@ void main() {
       expect(states, [CentralState.idle]);
       await subscription.cancel();
     });
+
+    test('a state from before every listener left is not replayed', () async {
+      MockStreamHandlerEventSink? native;
+      messenger.setMockStreamHandler(
+        stateChannel,
+        MockStreamHandler.inline(onListen: (_, sink) => native = sink),
+      );
+
+      final first = ble.onCentralStateChanged.listen(null);
+      await settle();
+      native!.success(CentralState.poweredOff.index);
+      await settle();
+      await first.cancel();
+      await settle();
+
+      final second = ble.onCentralStateChanged.listen(null);
+      await settle();
+      final states = <CentralState>[];
+      final third = ble.onCentralStateChanged.listen(states.add);
+      native!.success(CentralState.idle.index);
+      await settle();
+
+      expect(states, [CentralState.idle]);
+      await second.cancel();
+      await third.cancel();
+    });
   });
 
   group('deprecated aliases', () {
