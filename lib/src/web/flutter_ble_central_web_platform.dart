@@ -4,7 +4,7 @@ import 'dart:js_interop';
 import 'package:flutter/services.dart';
 import 'package:flutter_ble_central/src/core/ble_central_platform.dart';
 import 'package:flutter_ble_central/src/web/web_bluetooth.dart';
-import 'package:web/web.dart' show DOMException, Event;
+import 'package:web/web.dart' show AbortController, DOMException, Event;
 
 // Values of the Dart enums that cross the channel.
 const _stateUnsupported = 1;
@@ -67,7 +67,8 @@ class BleCentralWebPlatform extends BleCentralPlatform {
       case 'requestDevice':
         result = await _requestDevice(args);
       case 'connect':
-        await device().connect(timeout: args['timeout'] as int? ?? 15);
+        await (await _remembered(args['address']! as String))
+            .connect(timeout: args['timeout'] as int? ?? 15);
         result = null;
       case 'disconnect':
         device().disconnect();
@@ -143,6 +144,26 @@ class BleCentralWebPlatform extends BleCentralPlatform {
         message: 'Unknown device $address; get it from requestDevice',
       ));
 
+  /// The device at [address], also when it was picked before this page
+  /// loaded and the browser lets the page have it back.
+  Future<_Device> _remembered(String address) async {
+    final bluetooth = _bluetooth;
+    if (!_devices.containsKey(address) &&
+        bluetooth != null &&
+        bluetooth.hasGetDevices) {
+      try {
+        for (final known in (await bluetooth.getDevices().toDart).toDart) {
+          if (known.id == address) {
+            _devices[address] ??= _Device(this, known, unseen: true);
+          }
+        }
+      } on Object {
+        // Falls through to the unknown device error.
+      }
+    }
+    return _device(address);
+  }
+
   Future<Map<String, Object?>?> _requestDevice(
     Map<Object?, Object?> args,
   ) async {
@@ -213,7 +234,7 @@ class BleCentralWebPlatform extends BleCentralPlatform {
 typedef _Key = ({String service, String characteristic, String? descriptor});
 
 class _Device {
-  _Device(this._owner, this._device) {
+  _Device(this._owner, this._device, {bool unseen = false}) : _unseen = unseen {
     _device.addEventListener(
       'gattserverdisconnected',
       ((Event _) {
@@ -233,6 +254,10 @@ class _Device {
   final Map<_Key, JSFunction> _listeners = {};
   Future<void> _pending = Future.value();
 
+  /// Whether the browser may not have seen the device advertise this session,
+  /// as with one from `getDevices`; it refuses to connect to it until it has.
+  bool _unseen;
+
   String get address => _device.id;
 
   bool get connected => _device.gatt?.connected ?? false;
@@ -249,18 +274,22 @@ class _Device {
         {'address': address, 'state': state},
       );
 
-  /// Connects, giving up after [timeout] seconds unless it is 0.
+  /// Connects; a device not seen yet is first waited for to advertise.
+  /// Both share one deadline of [timeout] seconds, unless it is 0.
   Future<void> connect({required int timeout}) async {
     if (connected) {
       _state(_gattConnected);
       return;
     }
     _state(_gattConnecting);
+    final elapsed = Stopwatch()..start();
+    Duration? left() =>
+        timeout > 0 ? Duration(seconds: timeout) - elapsed.elapsed : null;
     try {
+      if (_unseen) await _advertisement(left());
       final connecting = _server.connect().toDart;
-      await (timeout > 0
-          ? connecting.timeout(Duration(seconds: timeout))
-          : connecting);
+      final limit = left();
+      await (limit != null ? connecting.timeout(limit) : connecting);
     } on TimeoutException {
       disconnect();
       _state(_gattDisconnected);
@@ -272,7 +301,34 @@ class _Device {
       _state(_gattDisconnected);
       throw PlatformException(code: 'CONNECTION_ERROR', message: '$e');
     }
+    _unseen = false;
     _state(_gattConnected);
+  }
+
+  /// Watches advertisements until one arrives, so the browser has seen the
+  /// device, for at most [limit]; skipped where the browser cannot watch them.
+  Future<void> _advertisement(Duration? limit) async {
+    if (!_device.hasWatchAdvertisements) return;
+    final seen = Completer<void>();
+    final listener = ((Event _) {
+      if (!seen.isCompleted) seen.complete();
+    }).toJS;
+    final watching = AbortController();
+    _device.addEventListener('advertisementreceived', listener);
+    try {
+      final received = () async {
+        await _device
+            .watchAdvertisements(
+              WatchAdvertisementsOptions(signal: watching.signal),
+            )
+            .toDart;
+        await seen.future;
+      }();
+      await (limit != null ? received.timeout(limit) : received);
+    } finally {
+      watching.abort();
+      _device.removeEventListener('advertisementreceived', listener);
+    }
   }
 
   void disconnect() => _device.gatt?.disconnect();

@@ -4,7 +4,7 @@ import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'package:flutter_ble_central/src/web/web_bluetooth.dart';
-import 'package:web/web.dart' show DOMException;
+import 'package:web/web.dart' show AbortSignal, DOMException, Event;
 
 /// The service of the fake peripheral.
 const echoService = '0000ffe0-0000-1000-8000-00805f9b34fb';
@@ -40,6 +40,13 @@ class _Bluetooth {
 
   JSPromise<JSBoolean> getAvailability() => Future.value(true.toJS).toJS;
 
+  /// Like Chrome, hands the device back unseen, so it has to advertise
+  /// before it connects.
+  JSPromise<JSArray<JSObject>> getDevices() {
+    _fake.device._seen = false;
+    return Future.value([_fake.device.js].toJS).toJS;
+  }
+
   JSPromise<JSObject> requestDevice(JSObject options) {
     _fake.lastOptions = options;
     if (!_fake.picks) {
@@ -50,6 +57,7 @@ class _Bluetooth {
         ),
       );
     }
+    _fake.device._seen = true;
     return Future.value(_fake.device.js).toJS;
   }
 }
@@ -77,6 +85,17 @@ class FakeDevice {
 
   final _Listeners _listeners = _Listeners();
   bool _connected = false;
+  bool _seen = true;
+
+  /// Whether the device advertises while it is watched.
+  bool advertises = true;
+
+  /// Whether the page is watching its advertisements.
+  bool watching = false;
+
+  /// How long after watching starts the device advertises.
+  Duration advertisementDelay = Duration.zero;
+
   bool _busy = false;
 
   /// Whether listing the characteristics fails.
@@ -100,6 +119,24 @@ class FakeDevice {
 
   void removeEventListener(String type, JSFunction listener) =>
       _listeners.remove(type, listener);
+
+  JSPromise<JSAny?> watchAdvertisements([JSObject? options]) {
+    watching = true;
+    options?.getProperty<AbortSignal?>('signal'.toJS)?.addEventListener(
+          'abort',
+          ((Event _) {
+            watching = false;
+          }).toJS,
+        );
+    if (advertises) {
+      Timer(advertisementDelay, () {
+        if (!watching) return;
+        _seen = true;
+        _listeners.dispatch('advertisementreceived');
+      });
+    }
+    return Future<JSAny?>.value().toJS;
+  }
 
   /// Completes with [value] a moment later, or rejects at once when another
   /// operation is still running, as browsers do.
@@ -134,6 +171,14 @@ class _Server {
   JSFunction? _abort;
 
   JSPromise<JSObject> connect() {
+    if (!_device._seen) {
+      return _reject(
+        DOMException(
+          'Bluetooth Device is no longer in range.',
+          'NetworkError',
+        ),
+      );
+    }
     if (!_device.connects) {
       return JSPromise<JSObject>(
         (JSFunction resolve, JSFunction reject) {

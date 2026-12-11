@@ -140,6 +140,51 @@ void main() {
     );
   });
 
+  test('connects to a device picked before the page loaded', () async {
+    await ble.connect(address: 'device-1');
+
+    expect(
+      await ble.getConnectionState('device-1'),
+      GattConnectionState.connected,
+    );
+    expect(bluetooth.device.watching, isFalse);
+  });
+
+  test('gives up on a remembered device that does not advertise', () async {
+    bluetooth.device.advertises = false;
+    final states =
+        ble.onConnectionStateChanged.map((e) => e.state).take(2).toList();
+
+    await expectLater(
+      ble.connect(address: 'device-1', timeout: 1),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+      ),
+    );
+    expect(
+      await states,
+      [GattConnectionState.connecting, GattConnectionState.disconnected],
+    );
+    expect(bluetooth.device.watching, isFalse);
+  });
+
+  test('shares the timeout between the advertisement and the connect',
+      () async {
+    bluetooth.device.advertisementDelay = const Duration(milliseconds: 900);
+    bluetooth.device.connects = false;
+    final elapsed = Stopwatch()..start();
+
+    await expectLater(
+      ble.connect(address: 'device-1', timeout: 1),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+      ),
+    );
+    expect(elapsed.elapsed, lessThan(const Duration(milliseconds: 1500)));
+  });
+
   test('gives up connecting after the timeout', () async {
     final device = await ble.requestDevice(services: ['ffe0']);
     bluetooth.device.connects = false;
