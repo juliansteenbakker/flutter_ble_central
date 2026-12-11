@@ -119,6 +119,10 @@ class MockBlueZ {
   Future<void> removeDevice(String address) =>
       _adapter._remove(_adapter._devices[address]!);
 
+  /// Finishes resolving the services of [address].
+  Future<void> resolve(String address) =>
+      _adapter._devices[address]!._resolve();
+
   /// Stops the mock and every client from [connect].
   Future<void> close() async {
     for (final client in _clients) {
@@ -242,6 +246,10 @@ class _Device extends DBusObject {
   bool _paired = false;
   final List<DBusObject> _gatt = [];
 
+  /// The clients subscribed to [echoCharacteristic]. BlueZ keeps them across
+  /// a dropped link and subscribes them again once the services resolve.
+  final Set<String> _subscribers = {};
+
   @override
   Map<String, Map<String, DBusValue>> get interfacesAndProperties => {
         _deviceInterface: {
@@ -320,7 +328,7 @@ class _Device extends DBusObject {
         'Primary': const DBusBoolean(true),
       },
     );
-    final characteristic = _Echo(service.path);
+    final characteristic = _Echo(service.path, this);
     final descriptor = _GattObject(
       DBusObjectPath('${characteristic.path.value}/desc0013'),
       _descriptorInterface,
@@ -342,6 +350,14 @@ class _Device extends DBusObject {
         'Connected': const DBusBoolean(true),
         'ServicesResolved': DBusBoolean(_resolved),
       },
+    );
+  }
+
+  Future<void> _resolve() async {
+    _resolved = true;
+    await emitPropertiesChanged(
+      _deviceInterface,
+      changedProperties: {'ServicesResolved': const DBusBoolean(true)},
     );
   }
 
@@ -398,12 +414,14 @@ class _GattObject extends DBusObject {
 }
 
 class _Echo extends DBusObject {
-  _Echo(DBusObjectPath service)
+  _Echo(DBusObjectPath service, this._device)
       : _service = service,
         super(DBusObjectPath('${service.value}/char0011'));
 
   final DBusObjectPath _service;
-  bool _notifying = false;
+  final _Device _device;
+  Set<String> get _subscribers => _device._subscribers;
+  bool get _notifying => _subscribers.isNotEmpty && _device._resolved;
   List<int> _value = const [0];
 
   @override
@@ -445,10 +463,14 @@ class _Echo extends DBusObject {
         }
         return DBusMethodSuccessResponse();
       case 'StartNotify':
-        _notifying = true;
+        // A client BlueZ kept across a dropped link is subscribed again once
+        // the services resolve; until then it answers InProgress.
+        if (!_subscribers.add(call.sender!) && !_device._resolved) {
+          return DBusMethodErrorResponse('org.bluez.Error.InProgress');
+        }
         return DBusMethodSuccessResponse();
       case 'StopNotify':
-        _notifying = false;
+        _subscribers.remove(call.sender);
         return DBusMethodSuccessResponse();
       default:
         return DBusMethodErrorResponse.unknownMethod();
