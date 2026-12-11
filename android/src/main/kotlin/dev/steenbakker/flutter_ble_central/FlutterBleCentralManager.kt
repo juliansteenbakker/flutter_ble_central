@@ -275,6 +275,8 @@ class FlutterBleCentralManager(context: Context) {
     callbacks.forEach { it(state) }
   }
 
+  fun hasPendingEnableRequest(): Boolean = bluetoothEnabledCallbacks.isNotEmpty()
+
   /** Answer every caller waiting on the enable Bluetooth dialog. */
   fun completeEnableRequest(enabled: Boolean) {
     val callbacks = bluetoothEnabledCallbacks.toList()
