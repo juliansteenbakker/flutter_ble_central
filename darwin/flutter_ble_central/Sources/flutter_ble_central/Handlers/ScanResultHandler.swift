@@ -163,21 +163,21 @@ public class ScanResultHandler: NSObject, FlutterStreamHandler {
         }
 
         if let serviceUUIDs = advertiseData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] {
-            result["serviceUuids"] = serviceUUIDs.map { $0.uuidString }
+            result["serviceUuids"] = serviceUUIDs.map(GattConnectionManager.fullUuid)
         }
 
         if let overflowUUIDs = advertiseData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] {
-            result["overflowServiceUUIDs"] = overflowUUIDs.map { $0.uuidString }
+            result["overflowServiceUUIDs"] = overflowUUIDs.map(GattConnectionManager.fullUuid)
         }
 
         if let solicitedUUIDs = advertiseData[CBAdvertisementDataSolicitedServiceUUIDsKey] as? [CBUUID] {
-            result["serviceSolicitationUuids"] = solicitedUUIDs.map { $0.uuidString }
+            result["serviceSolicitationUuids"] = solicitedUUIDs.map(GattConnectionManager.fullUuid)
         }
 
         if let serviceData = advertiseData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data] {
             var mapped: [String: [UInt8]] = [:]
             for (key, value) in serviceData {
-                mapped[key.uuidString] = [UInt8](value)
+                mapped[GattConnectionManager.fullUuid(key)] = [UInt8](value)
             }
             result["serviceData"] = mapped
         }

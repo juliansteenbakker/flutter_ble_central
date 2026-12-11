@@ -50,7 +50,6 @@ final class FlutterBleCentralManager {
     private let centralManagerDelegate: CentralManagerDelegate
 
     /// Serves the GATT client half: connections, discovery, reads and writes.
-    /// Built in `init`, after the central manager it works through.
     private(set) var gatt: GattConnectionManager!
 
     /// Queue CoreBluetooth delivers its callbacks on.
@@ -79,6 +78,16 @@ final class FlutterBleCentralManager {
         connectionStateHandler: ConnectionEventHandler,
         characteristicValueHandler: ConnectionEventHandler
     ) {
+        // The GATT manager and its callbacks are wired up before the central
+        // manager exists: a restored one reports `willRestoreState` on
+        // `callbackQueue` straight away, while this is still running.
+        let gatt = GattConnectionManager(
+            queue: callbackQueue,
+            connectionStateHandler: connectionStateHandler,
+            characteristicValueHandler: characteristicValueHandler
+        )
+        self.gatt = gatt
+
         self.centralManagerDelegate = CentralManagerDelegate(
             onStateChange: { state in
                 stateChangedHandler.publishPeripheralState(state: state)
@@ -91,6 +100,21 @@ final class FlutterBleCentralManager {
                 )
             }
         )
+        centralManagerDelegate.onConnect = { peripheral, _ in
+            gatt.handleDidConnect(peripheral)
+        }
+        centralManagerDelegate.onConnectFailed = { peripheral, error in
+            gatt.handleDidFailToConnect(peripheral, error: error)
+        }
+        centralManagerDelegate.onDisconnect = { peripheral, error in
+            gatt.handleDidDisconnect(peripheral, error: error)
+        }
+        centralManagerDelegate.onRestore = { peripherals in
+            gatt.restore(peripherals)
+        }
+        centralManagerDelegate.onUnavailable = {
+            gatt.handleBluetoothUnavailable()
+        }
 
         var options: [String: Any] = [:]
 #if os(iOS)
@@ -109,28 +133,7 @@ final class FlutterBleCentralManager {
             queue: callbackQueue,
             options: options
         )
-
-        // Built after the central manager, since it needs it, and wired into the
-        // delegate afterwards for the same reason. Each of these arrives on
-        // `callbackQueue`, which is where the GATT manager keeps its state.
-        self.gatt = GattConnectionManager(
-            centralManager: centralManager,
-            queue: callbackQueue,
-            connectionStateHandler: connectionStateHandler,
-            characteristicValueHandler: characteristicValueHandler
-        )
-        centralManagerDelegate.onConnect = { [weak self] peripheral, _ in
-            self?.gatt.handleDidConnect(peripheral)
-        }
-        centralManagerDelegate.onConnectFailed = { [weak self] peripheral, error in
-            self?.gatt.handleDidFailToConnect(peripheral, error: error)
-        }
-        centralManagerDelegate.onDisconnect = { [weak self] peripheral, error in
-            self?.gatt.handleDidDisconnect(peripheral, error: error)
-        }
-        centralManagerDelegate.onRestore = { [weak self] peripherals in
-            self?.gatt.restore(peripherals)
-        }
+        gatt.attach(centralManager)
     }
 
     /**

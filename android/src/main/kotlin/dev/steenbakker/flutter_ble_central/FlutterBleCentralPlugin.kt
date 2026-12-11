@@ -194,7 +194,8 @@ class FlutterBleCentralPlugin :
   /**
    * Handles all incoming method calls from Flutter.
    */
-  override fun onMethodCall(call: MethodCall, result: Result) {
+  override fun onMethodCall(call: MethodCall, reply: Result) {
+    val result = ReplyOnce(reply)
     if (flutterBleCentralManager == null || context == null) {
       safeResult(result) {
         result.error("Not initialized", "FlutterBleCentral is not correctly initialized", null)
@@ -634,25 +635,19 @@ class FlutterBleCentralPlugin :
     val autoConnect = args["autoConnect"] as? Boolean ?: false
     val timeout = args["timeout"] as? Int ?: 15
 
-    if (address == null) {
-      result.error("INVALID_ARGUMENTS", "Address is required", null)
+    if (address == null || !BluetoothAdapter.checkBluetoothAddress(address)) {
+      result.error("INVALID_ARGUMENTS", "A valid address is required", null)
       return
     }
 
-    gattConnectionManager?.connect(
-      context!!,
-      address,
-      autoConnect,
-      timeout,
-      onError = { error ->
-        safeResult(result) {
-          result.error("CONNECTION_ERROR", error, null)
-        }
-      }
-    )
-
+    // How the connection turns out is reported on the connection state stream.
+    val error = gattConnectionManager?.connect(context!!, address, autoConnect, timeout)
     safeResult(result) {
-      result.success(null)
+      if (error == null) {
+        result.success(null)
+      } else {
+        result.error("CONNECTION_ERROR", error, null)
+      }
     }
   }
 
@@ -693,6 +688,8 @@ class FlutterBleCentralPlugin :
     // them, so the scan is forgotten here and a new start begins cleanly.
     if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
       dropScan()
+      // Connections end with the adapter, but their callbacks often never come.
+      if (hasBluetoothConnectPermission()) gattConnectionManager?.closeAll()
     }
     val centralState = when (state) {
       BluetoothAdapter.STATE_OFF -> CentralState.poweredOff
@@ -1133,19 +1130,20 @@ class FlutterBleCentralPlugin :
       return
     }
 
+    // The outcome of the bonding is published via event channel
     gattConnectionManager?.createBond(
       address,
+      onStarted = {
+        safeResult(result) {
+          result.success(null)
+        }
+      },
       onError = { error ->
         safeResult(result) {
           result.error("BOND_ERROR", error, null)
         }
       }
     )
-
-    // Return success immediately, bond state changes will be published via event channel
-    safeResult(result) {
-      result.success(null)
-    }
   }
 
   /**
