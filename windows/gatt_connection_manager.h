@@ -157,7 +157,18 @@ class GattConnectionManager {
     std::map<std::string, winrt::Windows::Devices::Bluetooth::
                               GenericAttributeProfile::GattCharacteristic>
         characteristics;
-    std::map<std::string, winrt::event_token> value_tokens;
+    // Kept with the object the handler is on: a rediscovery replaces the
+    // cached characteristic, and the token only revokes against its own.
+    struct Subscription {
+      winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+          GattCharacteristic characteristic{nullptr};
+      winrt::event_token token{};
+    };
+    std::map<std::string, Subscription> subscriptions;
+
+    // A connect that has not opened its session yet. The entry exists so a
+    // disconnect can cancel it; device and session are still null.
+    bool pending = false;
 
     // The last state published, so only changes are sent.
     ConnectionState state = ConnectionState::Disconnected;
@@ -203,6 +214,12 @@ class GattConnectionManager {
       winrt::Windows::Devices::Bluetooth::BluetoothLEDevice sender,
       std::shared_ptr<std::atomic_bool> lifetime,
       winrt::apartment_context ui_thread);
+
+  // Registers the handler that forwards a characteristic's notifications.
+  winrt::event_token Subscribe(
+      const std::string& key, const std::string& characteristic_key,
+      winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+          GattCharacteristic const& characteristic);
 
   // Hands a notification to Dart. A ValueChanged arrives on the thread pool, so
   // this hops back before it touches anything.

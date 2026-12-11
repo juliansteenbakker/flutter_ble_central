@@ -547,6 +547,108 @@ void main() {
     );
   });
 
+  group('event streams', () {
+    const prefix = 'dev.steenbakker.flutter_ble_central/';
+    const scanChannel = EventChannel('${prefix}scan_result');
+    const stateChannel = EventChannel('${prefix}ble_state_changed');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+    tearDown(() {
+      messenger
+        ..setMockStreamHandler(scanChannel, null)
+        ..setMockStreamHandler(stateChannel, null);
+    });
+
+    test('scan results reach the parsed and the raw stream at once', () async {
+      MockStreamHandlerEventSink? native;
+      var listens = 0;
+      var cancels = 0;
+      messenger.setMockStreamHandler(
+        scanChannel,
+        MockStreamHandler.inline(
+          onListen: (_, sink) {
+            listens++;
+            native = sink;
+          },
+          onCancel: (_) => cancels++,
+        ),
+      );
+
+      final parsed = <int?>[];
+      final raw = <Object?>[];
+      final parsedSubscription =
+          ble.onScanResult.listen((result) => parsed.add(result.rssi));
+      final rawSubscription = ble.onRawScanResult.listen(raw.add);
+      await settle();
+      native!.success(<Object?, Object?>{'rssi': -70});
+      await settle();
+
+      expect(parsed, [-70]);
+      expect(raw, hasLength(1));
+
+      await rawSubscription.cancel();
+      native!.success(<Object?, Object?>{'rssi': -60});
+      await settle();
+
+      expect(parsed, [-70, -60]);
+      expect(listens, 1);
+      expect(cancels, 0);
+      await parsedSubscription.cancel();
+    });
+
+    test('a later listener to the state is told the current one', () async {
+      var listens = 0;
+      messenger.setMockStreamHandler(
+        stateChannel,
+        MockStreamHandler.inline(
+          onListen: (_, sink) {
+            listens++;
+            sink.success(CentralState.idle.index);
+          },
+        ),
+      );
+
+      final states = <CentralState>[];
+      final subscription = ble.onCentralStateChanged.listen(states.add);
+      await settle();
+      expect(states, [CentralState.idle]);
+
+      expect(await ble.onCentralStateChanged.first, CentralState.idle);
+      expect(listens, 1);
+      expect(states, [CentralState.idle]);
+      await subscription.cancel();
+    });
+
+    test('a state from before every listener left is not replayed', () async {
+      MockStreamHandlerEventSink? native;
+      messenger.setMockStreamHandler(
+        stateChannel,
+        MockStreamHandler.inline(onListen: (_, sink) => native = sink),
+      );
+
+      final first = ble.onCentralStateChanged.listen(null);
+      await settle();
+      native!.success(CentralState.poweredOff.index);
+      await settle();
+      await first.cancel();
+      await settle();
+
+      final second = ble.onCentralStateChanged.listen(null);
+      await settle();
+      final states = <CentralState>[];
+      final third = ble.onCentralStateChanged.listen(states.add);
+      native!.success(CentralState.idle.index);
+      await settle();
+
+      expect(states, [CentralState.idle]);
+      await second.cancel();
+      await third.cancel();
+    });
+  });
+
   group('deprecated aliases', () {
     test('BluetoothCentralState resolves to CentralBluetoothState', () {
       // Exercising the deprecated alias is the point of this test.
