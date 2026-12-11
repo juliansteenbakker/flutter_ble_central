@@ -1301,10 +1301,10 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
     while (mounted) {
       // Scanning with the radio off would ask the user to turn it on, which
       // is the step the operator is about to take, so wait for it instead.
-      if (_centralState == CentralState.poweredOff) {
-        await _ble.onCentralStateChanged.firstWhere(
-          (state) => state != CentralState.poweredOff,
-        );
+      // Asked rather than taken from the state stream, since the link can
+      // drop before the radio going off is reported there.
+      if (!await _ble.isBluetoothOn) {
+        await Future<void>.delayed(const Duration(seconds: 1));
         continue;
       }
       try {
