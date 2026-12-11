@@ -683,8 +683,9 @@ class _Peripheral {
         replySignature: DBusSignature(''),
       );
     } on Object catch (e) {
-      // BlueZ keeps a subscription across a dropped link and renews it on
-      // reconnect; until it has, it answers InProgress.
+      // BlueZ keeps a subscription across a dropped link and renews it once
+      // the services resolve again; until then it answers InProgress. That
+      // renewal can still fail, which this reports as success.
       final subscribed = e is DBusMethodResponseException &&
           e.errorName == 'org.bluez.Error.InProgress';
       if (!subscribed) {

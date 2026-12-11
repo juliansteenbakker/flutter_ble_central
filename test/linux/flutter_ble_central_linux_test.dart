@@ -136,25 +136,27 @@ void main() {
     );
   });
 
-  test('subscribes again after the link drops', () async {
-    Future<void> subscribe() async {
-      await ble.discoverServices(_address);
-      await ble.setCharacteristicNotification(
-        address: _address,
-        serviceUuid: 'ffe0',
-        characteristicUuid: 'ffe1',
-        enable: true,
-      );
-    }
+  test('subscribes again before BlueZ has renewed the subscription', () async {
+    Future<void> subscribe() => ble.setCharacteristicNotification(
+          address: _address,
+          serviceUuid: 'ffe0',
+          characteristicUuid: 'ffe1',
+          enable: true,
+        );
 
     await connected();
+    await ble.discoverServices(_address);
     await subscribe();
     final dropped = ble.onConnectionStateChanged.first;
     await bluez.dropLink(_address);
     await dropped;
 
+    // Connected, but the services and the subscription are not back yet.
+    bluez.resolveServices = false;
     await connected();
     await subscribe();
+    await bluez.resolve(_address);
+
     final value = ble.onCharacteristicValueChanged.first;
     await ble.writeCharacteristic(
       address: _address,
