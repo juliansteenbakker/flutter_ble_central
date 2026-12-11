@@ -42,6 +42,7 @@ class GattConnectionManager(
         private const val OPERATION_TIMEOUT_MS = 10000L // 10 seconds
         // ATT gives a request 30 seconds before the link is dropped
         private const val CALLBACK_TIMEOUT_MS = 30000L
+        private const val SERVICES_TARGET = "services"
 
         /**
          * Convert GATT status code to human-readable error message
@@ -125,7 +126,7 @@ class GattConnectionManager(
     /** Thrown by an operation that could not start, with the reason to report. */
     private class OperationFailed(message: String) : Exception(message)
 
-    private enum class GattCallback { CHARACTERISTIC_READ, CHARACTERISTIC_WRITE, DESCRIPTOR_READ, DESCRIPTOR_WRITE }
+    private enum class GattCallback { CHARACTERISTIC_READ, CHARACTERISTIC_WRITE, DESCRIPTOR_READ, DESCRIPTOR_WRITE, SERVICE_DISCOVERY }
 
     /**
      * Represents a GATT operation (read, write, etc.)
@@ -139,7 +140,8 @@ class GattConnectionManager(
         val target: String,
         val operation: () -> Boolean,
         val onSuccess: (() -> Unit)? = null,
-        val onError: ((String) -> Unit)? = null
+        val onError: ((String) -> Unit)? = null,
+        val timeoutMs: Long = OPERATION_TIMEOUT_MS
     ) {
         var timeout: Runnable? = null
     }
@@ -296,8 +298,7 @@ class GattConnectionManager(
      */
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun discoverServices(address: String, onComplete: (List<Map<String, Any>>) -> Unit, onError: (String) -> Unit) {
-        val gatt = gattConnections[address]
-        if (gatt == null) {
+        if (gattConnections[address] == null) {
             onError("Device not connected")
             return
         }
@@ -307,12 +308,22 @@ class GattConnectionManager(
         // onServiceChanged ever arriving.
         if (!awaitCallback(serviceDiscoveryCallbacks, address, Pair(onComplete, onError), "Service discovery")) return
 
-        // Trigger discovery
-        if (!gatt.discoverServices()) {
-            serviceDiscoveryCallbacks.remove(address)
-            onError("Failed to start service discovery")
-        }
-        // Result will be delivered via BluetoothGattCallback.onServicesDiscovered
+        // Starting discovery empties the services BluetoothGatt matches callbacks
+        // against, so it waits its turn behind the operations in flight. Until
+        // it answers, nothing is sent to a characteristic it may replace.
+        discoveredServices.remove(address)
+        enqueueOperation(GattOperation(
+            address = address,
+            callback = GattCallback.SERVICE_DISCOVERY,
+            target = SERVICES_TARGET,
+            operation = { gattConnections[address]?.discoverServices() ?: false },
+            onError = { error ->
+                serviceDiscoveryCallbacks.remove(address)?.second?.invoke(
+                    if (error == "Operation failed") "Failed to start service discovery" else error
+                )
+            },
+            timeoutMs = CALLBACK_TIMEOUT_MS
+        ))
     }
 
     /**
@@ -657,6 +668,7 @@ class GattConnectionManager(
                     Log.e(TAG, errorMsg)
                     callbacks?.second?.invoke(errorMsg)
                 }
+                completeOperation(address, GattCallback.SERVICE_DISCOVERY, SERVICES_TARGET, status == BluetoothGatt.GATT_SUCCESS)
             }
 
             override fun onCharacteristicRead(
@@ -933,7 +945,7 @@ class GattConnectionManager(
             }
         }
         operation.timeout = timeoutRunnable
-        handler.postDelayed(timeoutRunnable, OPERATION_TIMEOUT_MS)
+        handler.postDelayed(timeoutRunnable, operation.timeoutMs)
 
         var error = "Operation failed"
         val success = try {
