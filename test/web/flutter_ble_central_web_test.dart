@@ -65,6 +65,36 @@ void main() {
     expect(await ble.requestDevice(services: ['ffe0']), isNull);
   });
 
+  test('reports an adapter disappearing and appearing', () async {
+    final states = <CentralState>[];
+    final subscription = ble.onCentralStateChanged.listen(states.add);
+    await pumpEventQueue();
+
+    bluetooth.hasAdapter = false;
+    await pumpEventQueue();
+    bluetooth.hasAdapter = true;
+    await pumpEventQueue();
+
+    expect(states, [
+      CentralState.idle,
+      CentralState.unsupported,
+      CentralState.idle,
+    ]);
+    await subscription.cancel();
+  });
+
+  test('refuses to pick without an adapter', () async {
+    bluetooth.hasAdapter = false;
+
+    await expectLater(
+      ble.requestDevice(services: ['ffe0']),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'REQUEST_DEVICE_ERROR'),
+      ),
+    );
+  });
+
   test('lists devices with any of the services or the name prefix', () async {
     await ble.requestDevice(services: ['ffe0', '180d'], namePrefix: 'Ec');
 
