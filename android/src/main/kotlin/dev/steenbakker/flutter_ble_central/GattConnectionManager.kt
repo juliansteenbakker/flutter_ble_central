@@ -17,6 +17,7 @@ import dev.steenbakker.flutter_ble_central.handlers.ConnectionStateHandler
 import dev.steenbakker.flutter_ble_central.handlers.CharacteristicValueHandler
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages GATT connections for multiple BLE devices.
@@ -295,18 +296,22 @@ class GattConnectionManager(
         // for: a short uuid comes back expanded to its 128 bit form, and a key
         // built from the short one would never be found again.
         val key = "$address:${characteristic.service.uuid}:${characteristic.uuid}"
+        // A failed read is answered by both the callback and the queue, and a
+        // queued one by the queue only, so whichever comes first answers it.
+        val callbacks = answerOnce(onComplete, onError)
 
         enqueueOperation(GattOperation(
             address = address,
             operation = {
                 // Store callbacks before initiating read
-                characteristicReadCallbacks[key] = Pair(onComplete, onError)
+                characteristicReadCallbacks[key] = callbacks
                 gattConnections[address]?.readCharacteristic(characteristic) ?: false
             },
             onSuccess = null, // Handled in callback
-            // A failed read is answered by the callback, which removes the key
-            // first; this only answers a read that never got that far.
-            onError = { characteristicReadCallbacks.remove(key)?.second?.invoke(it) }
+            onError = {
+                characteristicReadCallbacks.remove(key, callbacks)
+                callbacks.second(it)
+            }
         ))
     }
 
@@ -463,16 +468,20 @@ class GattConnectionManager(
         // Keyed the same way as a characteristic read, and for the same reason.
         val key = "$address:${descriptor.characteristic.service.uuid}:" +
             "${descriptor.characteristic.uuid}:${descriptor.uuid}"
+        val callbacks = answerOnce(onComplete, onError)
 
         enqueueOperation(GattOperation(
             address = address,
             operation = {
                 // Store callbacks before initiating read
-                descriptorReadCallbacks[key] = Pair(onComplete, onError)
+                descriptorReadCallbacks[key] = callbacks
                 gattConnections[address]?.readDescriptor(descriptor) ?: false
             },
             onSuccess = null, // Handled in callback
-            onError = { descriptorReadCallbacks.remove(key)?.second?.invoke(it) }
+            onError = {
+                descriptorReadCallbacks.remove(key, callbacks)
+                callbacks.second(it)
+            }
         ))
     }
 
@@ -802,6 +811,18 @@ class GattConnectionManager(
         }
     }
 
+    /** Wraps a read's callbacks so only the first of them is called. */
+    private fun answerOnce(
+        onComplete: (ByteArray) -> Unit,
+        onError: (String) -> Unit
+    ): Pair<(ByteArray) -> Unit, (String) -> Unit> {
+        val answered = AtomicBoolean(false)
+        return Pair(
+            { value -> if (answered.compareAndSet(false, true)) onComplete(value) },
+            { error -> if (answered.compareAndSet(false, true)) onError(error) }
+        )
+    }
+
     private fun enqueueOperation(operation: GattOperation) {
         synchronized(queueLock) {
             operationQueue.add(operation)
@@ -901,12 +922,15 @@ class GattConnectionManager(
             val device = adapter.getRemoteDevice(address)
 
             if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                onError("Device is already bonded")
+                // Nothing to wait for, so report the bond as the other platforms do.
+                onStarted()
+                bondStateHandler.publishBondState(address, BluetoothDevice.BOND_BONDED)
                 return
             }
 
             if (device.bondState == BluetoothDevice.BOND_BONDING) {
-                onError("Bonding is already in progress")
+                // Its outcome is published like that of a new one.
+                onStarted()
                 return
             }
 
