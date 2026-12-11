@@ -59,6 +59,20 @@ extension type BluetoothDevice._(JSObject _) implements EventTarget {
 
   /// The GATT server.
   external BluetoothRemoteGATTServer? get gatt;
+
+  /// Whether the browser has [watchAdvertisements].
+  bool get hasWatchAdvertisements => has('watchAdvertisements');
+
+  /// Fires `advertisementreceived` for each advertisement until aborted.
+  external JSPromise<JSAny?> watchAdvertisements([
+    WatchAdvertisementsOptions options,
+  ]);
+}
+
+/// Options for [BluetoothDevice.watchAdvertisements].
+extension type WatchAdvertisementsOptions._(JSObject _) implements JSObject {
+  /// Creates options that stop watching once [signal] aborts.
+  external factory WatchAdvertisementsOptions({AbortSignal? signal});
 }
 
 /// The `BluetoothRemoteGATTServer` interface.

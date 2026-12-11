@@ -124,6 +124,26 @@ void main() {
       await ble.getConnectionState('device-1'),
       GattConnectionState.connected,
     );
+    expect(bluetooth.device.watching, isFalse);
+  });
+
+  test('gives up on a remembered device that does not advertise', () async {
+    bluetooth.device.advertises = false;
+    final states =
+        ble.onConnectionStateChanged.map((e) => e.state).take(2).toList();
+
+    await expectLater(
+      ble.connect(address: 'device-1', timeout: 1),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+      ),
+    );
+    expect(
+      await states,
+      [GattConnectionState.connecting, GattConnectionState.disconnected],
+    );
+    expect(bluetooth.device.watching, isFalse);
   });
 
   test('reports a link the peripheral drops', () async {

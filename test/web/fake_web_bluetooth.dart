@@ -1,9 +1,10 @@
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'package:flutter_ble_central/src/web/web_bluetooth.dart';
-import 'package:web/web.dart' show DOMException;
+import 'package:web/web.dart' show AbortSignal, DOMException, Event;
 
 /// The service of the fake peripheral.
 const echoService = '0000ffe0-0000-1000-8000-00805f9b34fb';
@@ -39,8 +40,12 @@ class _Bluetooth {
 
   JSPromise<JSBoolean> getAvailability() => Future.value(true.toJS).toJS;
 
-  JSPromise<JSArray<JSObject>> getDevices() =>
-      Future.value([_fake.device.js].toJS).toJS;
+  /// Like Chrome, hands the device back unseen, so it has to advertise
+  /// before it connects.
+  JSPromise<JSArray<JSObject>> getDevices() {
+    _fake.device._seen = false;
+    return Future.value([_fake.device.js].toJS).toJS;
+  }
 
   JSPromise<JSObject> requestDevice(JSObject options) {
     _fake.lastOptions = options;
@@ -52,6 +57,7 @@ class _Bluetooth {
         ),
       );
     }
+    _fake.device._seen = true;
     return Future.value(_fake.device.js).toJS;
   }
 }
@@ -79,6 +85,13 @@ class FakeDevice {
 
   final _Listeners _listeners = _Listeners();
   bool _connected = false;
+  bool _seen = true;
+
+  /// Whether the device advertises while it is watched.
+  bool advertises = true;
+
+  /// Whether the page is watching its advertisements.
+  bool watching = false;
 
   late final JSObject js = createJSInteropWrapper(this);
   late final JSObject _server = createJSInteropWrapper(_Server(this));
@@ -96,6 +109,24 @@ class FakeDevice {
   void removeEventListener(String type, JSFunction listener) =>
       _listeners.remove(type, listener);
 
+  JSPromise<JSAny?> watchAdvertisements([JSObject? options]) {
+    watching = true;
+    options?.getProperty<AbortSignal?>('signal'.toJS)?.addEventListener(
+          'abort',
+          ((Event _) {
+            watching = false;
+          }).toJS,
+        );
+    if (advertises) {
+      Timer.run(() {
+        if (!watching) return;
+        _seen = true;
+        _listeners.dispatch('advertisementreceived');
+      });
+    }
+    return Future<JSAny?>.value().toJS;
+  }
+
   /// Drops the link, as if the peripheral went away.
   void dropLink() {
     _connected = false;
@@ -112,6 +143,14 @@ class _Server {
   bool get connected => _device._connected;
 
   JSPromise<JSObject> connect() {
+    if (!_device._seen) {
+      return _reject(
+        DOMException(
+          'Bluetooth Device is no longer in range.',
+          'NetworkError',
+        ),
+      );
+    }
     _device._connected = true;
     return Future.value(_device._server).toJS;
   }
