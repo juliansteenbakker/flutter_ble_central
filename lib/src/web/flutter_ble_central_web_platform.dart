@@ -49,6 +49,11 @@ class BleCentralWebPlatform extends BleCentralPlatform {
   Future<T?> invokeMethod<T>(String method, [Object? arguments]) async {
     final args = arguments is Map ? arguments : const <Object?, Object?>{};
     _Device device() => _device(args['address']! as String);
+    Future<R> gatt<R>(Future<R> Function(_Device device) operation) {
+      final target = device();
+      return target._queued(() => operation(target));
+    }
+
     final Object? result;
     switch (method) {
       case 'isSupported':
@@ -73,28 +78,34 @@ class BleCentralWebPlatform extends BleCentralPlatform {
             ? _gattConnected
             : _gattDisconnected;
       case 'discoverServices':
-        result = await device().discover();
+        result = await gatt((device) => device.discover());
       case 'readCharacteristic':
-        result = await device().readCharacteristic(_key(args));
+        result = await gatt((device) => device.readCharacteristic(_key(args)));
       case 'writeCharacteristic':
-        await device().writeCharacteristic(
-          _key(args),
-          args['value']! as Uint8List,
-          withoutResponse: args['withoutResponse'] as bool? ?? false,
+        await gatt(
+          (device) => device.writeCharacteristic(
+            _key(args),
+            args['value']! as Uint8List,
+            withoutResponse: args['withoutResponse'] as bool? ?? false,
+          ),
         );
         result = null;
       case 'setCharacteristicNotification':
-        await device().setNotification(
-          _key(args),
-          enable: args['enable']! as bool,
+        await gatt(
+          (device) => device.setNotification(
+            _key(args),
+            enable: args['enable']! as bool,
+          ),
         );
         result = null;
       case 'readDescriptor':
-        result = await device().readDescriptor(_key(args));
+        result = await gatt((device) => device.readDescriptor(_key(args)));
       case 'writeDescriptor':
-        await device().writeDescriptor(
-          _key(args),
-          args['value']! as Uint8List,
+        await gatt(
+          (device) => device.writeDescriptor(
+            _key(args),
+            args['value']! as Uint8List,
+          ),
         );
         result = null;
       case 'requestMtu':
@@ -166,23 +177,18 @@ class BleCentralWebPlatform extends BleCentralPlatform {
     ];
     final namePrefix = args['namePrefix'] as String?;
     final acceptAll = args['acceptAllDevices'] as bool? ?? false;
+    final usable = {...services, ...optional}.map((s) => s.toJS).toList().toJS;
+    // A device matches when it passes any one filter, but all of a filter.
     final options = acceptAll
-        ? RequestDeviceOptions(
-            acceptAllDevices: true,
-            optionalServices:
-                [...services, ...optional].map((s) => s.toJS).toList().toJS,
-          )
+        ? RequestDeviceOptions(acceptAllDevices: true, optionalServices: usable)
         : RequestDeviceOptions(
             filters: [
-              if (services.isNotEmpty)
-                BluetoothLEScanFilter(
-                  services: services.map((s) => s.toJS).toList().toJS,
-                  namePrefix: namePrefix,
-                ),
-              if (services.isEmpty && namePrefix != null)
+              for (final service in services)
+                BluetoothLEScanFilter(services: [service.toJS].toJS),
+              if (namePrefix != null)
                 BluetoothLEScanFilter(namePrefix: namePrefix),
             ].toJS,
-            optionalServices: optional.map((s) => s.toJS).toList().toJS,
+            optionalServices: usable,
           );
 
     final BluetoothDevice picked;
@@ -246,6 +252,7 @@ class _Device {
   final Map<_Key, BluetoothRemoteGATTCharacteristic> _characteristics = {};
   final Map<_Key, BluetoothRemoteGATTDescriptor> _descriptors = {};
   final Map<_Key, JSFunction> _listeners = {};
+  Future<void> _pending = Future.value();
 
   /// Whether the browser may not have seen the device advertise this session,
   /// as with one from `getDevices`; it refuses to connect to it until it has.
@@ -267,18 +274,24 @@ class _Device {
         {'address': address, 'state': state},
       );
 
-  /// Connects; a device not seen yet is first waited for to advertise, for
-  /// at most [timeout] seconds unless it is 0.
+  /// Connects; a device not seen yet is first waited for to advertise.
+  /// Both share one deadline of [timeout] seconds, unless it is 0.
   Future<void> connect({required int timeout}) async {
     if (connected) {
       _state(_gattConnected);
       return;
     }
     _state(_gattConnecting);
+    final elapsed = Stopwatch()..start();
+    Duration? left() =>
+        timeout > 0 ? Duration(seconds: timeout) - elapsed.elapsed : null;
     try {
-      if (_unseen) await _advertisement(timeout);
-      await _server.connect().toDart;
+      if (_unseen) await _advertisement(left());
+      final connecting = _server.connect().toDart;
+      final limit = left();
+      await (limit != null ? connecting.timeout(limit) : connecting);
     } on TimeoutException {
+      disconnect();
       _state(_gattDisconnected);
       throw PlatformException(
         code: 'CONNECTION_ERROR',
@@ -293,8 +306,8 @@ class _Device {
   }
 
   /// Watches advertisements until one arrives, so the browser has seen the
-  /// device; skipped where the browser cannot watch them.
-  Future<void> _advertisement(int timeout) async {
+  /// device, for at most [limit]; skipped where the browser cannot watch them.
+  Future<void> _advertisement(Duration? limit) async {
     if (!_device.hasWatchAdvertisements) return;
     final seen = Completer<void>();
     final listener = ((Event _) {
@@ -311,9 +324,7 @@ class _Device {
             .toDart;
         await seen.future;
       }();
-      await (timeout > 0
-          ? received.timeout(Duration(seconds: timeout))
-          : received);
+      await (limit != null ? received.timeout(limit) : received);
     } finally {
       watching.abort();
       _device.removeEventListener('advertisementreceived', listener);
@@ -321,6 +332,14 @@ class _Device {
   }
 
   void disconnect() => _device.gatt?.disconnect();
+
+  /// Runs [operation] once the ones before it are done; the browser rejects a
+  /// GATT operation while another is in progress.
+  Future<T> _queued<T>(Future<T> Function() operation) {
+    final result = _pending.then((_) => operation());
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
 
   void _clear() {
     for (final MapEntry(:key, value: listener) in _listeners.entries) {
@@ -339,9 +358,14 @@ class _Device {
     } on Object catch (e) {
       // NotFoundError: none of the services this page may use is there.
       if (_isNotFound(e)) return [];
-      throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
+      throw PlatformException(
+        code: 'SERVICE_DISCOVERY_ERROR',
+        message: '$e',
+      );
     }
-    _clear();
+    // Collected apart, so a failure leaves the previous discovery in place.
+    final found = <_Key, BluetoothRemoteGATTCharacteristic>{};
+    final foundDescriptors = <_Key, BluetoothRemoteGATTDescriptor>{};
     final result = <Object?>[];
     for (final service in services) {
       final characteristics = <Object?>[];
@@ -351,10 +375,10 @@ class _Device {
           characteristic: characteristic.uuid,
           descriptor: null,
         );
-        _characteristics.putIfAbsent(key, () => characteristic);
+        found.putIfAbsent(key, () => characteristic);
         final descriptors = <Object?>[];
         for (final descriptor in await _all(characteristic.getDescriptors())) {
-          _descriptors.putIfAbsent(
+          foundDescriptors.putIfAbsent(
             (
               service: service.uuid,
               characteristic: characteristic.uuid,
@@ -391,6 +415,17 @@ class _Device {
         'characteristics': characteristics,
       });
     }
+    // Notifications stay started, so their listeners move to the new objects.
+    final listening = Map.of(_listeners);
+    _clear();
+    _characteristics.addAll(found);
+    _descriptors.addAll(foundDescriptors);
+    for (final MapEntry(:key, value: listener) in listening.entries) {
+      final characteristic = _characteristics[key];
+      if (characteristic == null) continue;
+      characteristic.addEventListener('characteristicvaluechanged', listener);
+      _listeners[key] = listener;
+    }
     return result;
   }
 
@@ -407,21 +442,24 @@ class _Device {
     }
   }
 
-  BluetoothRemoteGATTCharacteristic _characteristic(_Key key) =>
+  /// The characteristic of [key], or a [PlatformException] with [code], the
+  /// one of the operation, when it was not discovered.
+  BluetoothRemoteGATTCharacteristic _characteristic(_Key key, String code) =>
       _characteristics[(
         service: key.service,
         characteristic: key.characteristic,
         descriptor: null,
       )] ??
       (throw PlatformException(
-        code: 'NOT_FOUND',
+        code: code,
         message: '${key.characteristic} was not discovered; call '
             'discoverServices first',
       ));
 
   Future<Uint8List> readCharacteristic(_Key key) async {
     try {
-      return _bytes(await _characteristic(key).readValue().toDart);
+      final characteristic = _characteristic(key, 'READ_ERROR');
+      return _bytes(await characteristic.readValue().toDart);
     } on PlatformException {
       rethrow;
     } on Object catch (e) {
@@ -434,7 +472,7 @@ class _Device {
     Uint8List value, {
     required bool withoutResponse,
   }) async {
-    final characteristic = _characteristic(key);
+    final characteristic = _characteristic(key, 'WRITE_ERROR');
     try {
       await (withoutResponse
               ? characteristic.writeValueWithoutResponse(value.toJS)
@@ -446,7 +484,7 @@ class _Device {
   }
 
   Future<void> setNotification(_Key key, {required bool enable}) async {
-    final characteristic = _characteristic(key);
+    final characteristic = _characteristic(key, 'NOTIFICATION_ERROR');
     final plain = (
       service: key.service,
       characteristic: key.characteristic,
@@ -466,7 +504,7 @@ class _Device {
       }
       if (!_listeners.containsKey(plain)) {
         final listener = ((Event _) {
-          final value = characteristic.value;
+          final value = _characteristics[plain]?.value;
           if (value == null) return;
           _owner._publish('characteristic_value', {
             'address': address,
@@ -484,31 +522,35 @@ class _Device {
     }
   }
 
-  BluetoothRemoteGATTDescriptor _descriptor(_Key key) =>
+  BluetoothRemoteGATTDescriptor _descriptor(_Key key, String code) =>
       _descriptors[key] ??
       (throw PlatformException(
-        code: 'NOT_FOUND',
+        code: code,
         message: '${key.descriptor} was not discovered; call '
             'discoverServices first',
       ));
 
   Future<Uint8List> readDescriptor(_Key key) async {
     try {
-      return _bytes(await _descriptor(key).readValue().toDart);
+      return _bytes(
+        await _descriptor(key, 'READ_DESCRIPTOR_ERROR').readValue().toDart,
+      );
     } on PlatformException {
       rethrow;
     } on Object catch (e) {
-      throw PlatformException(code: 'READ_ERROR', message: '$e');
+      throw PlatformException(code: 'READ_DESCRIPTOR_ERROR', message: '$e');
     }
   }
 
   Future<void> writeDescriptor(_Key key, Uint8List value) async {
     try {
-      await _descriptor(key).writeValue(value.toJS).toDart;
+      await _descriptor(key, 'WRITE_DESCRIPTOR_ERROR')
+          .writeValue(value.toJS)
+          .toDart;
     } on PlatformException {
       rethrow;
     } on Object catch (e) {
-      throw PlatformException(code: 'WRITE_ERROR', message: '$e');
+      throw PlatformException(code: 'WRITE_DESCRIPTOR_ERROR', message: '$e');
     }
   }
 
