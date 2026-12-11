@@ -116,6 +116,13 @@ const callTimeout = Duration(seconds: 20);
 /// How long a check made of several calls, such as a whole reconnect, is given.
 const linkTimeout = Duration(seconds: 90);
 
+/// How long Windows keeps the radio link up after `disconnect` has let go of
+/// it. WinRT has no call that drops a link; the system does so once nothing
+/// has used it for a few seconds, and a connect before then reuses it.
+final Duration linkReleaseDelay = Platform.isWindows
+    ? const Duration(seconds: 5)
+    : Duration.zero;
+
 void main() => runApp(const InteropHarnessApp());
 
 /// Names this platform the way the report does.
@@ -929,6 +936,8 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       await disconnected.timeout(callTimeout);
       return 'disconnected';
     });
+    // So the peripheral sees the link go before the reconnects bring it back.
+    await Future<void>.delayed(linkReleaseDelay);
 
     await _check('getConnectionState.afterDisconnect', () async {
       final state = await _ble.getConnectionState(address);
@@ -1233,6 +1242,8 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       );
       await _closeLinkQuietly(address);
     }
+    // The old link has to be gone before a new address can be connected to.
+    await Future<void>.delayed(linkReleaseDelay);
 
     var current = address;
     await _check('restart.reconnect', () async {
