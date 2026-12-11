@@ -511,11 +511,16 @@ class FlutterBleCentralPlugin :
         }
         return
       }
+      // Below Tiramisu this turns the adapter on without asking; from Tiramisu
+      // on that is not allowed and it stays off.
       flutterBleCentralManager!!.enableBluetooth(activity, null)
     }
 
     safeResult(result) {
-      result.success(true)
+      result.success(
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+          flutterBleCentralManager!!.isBluetoothEnabled()
+      )
     }
   }
 
