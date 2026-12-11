@@ -316,7 +316,17 @@ class GattConnectionManager(
             address = address,
             callback = GattCallback.SERVICE_DISCOVERY,
             target = SERVICES_TARGET,
-            operation = { gattConnections[address]?.discoverServices() ?: false },
+            operation = {
+                val gatt = gattConnections[address]
+                if (gatt == null) {
+                    false
+                } else {
+                    // Asked again, the stack answers from its own cache of the
+                    // last discovery, so that is cleared first.
+                    refreshCache(gatt)
+                    gatt.discoverServices()
+                }
+            },
             onError = { error ->
                 serviceDiscoveryCallbacks.remove(address)?.second?.invoke(
                     if (error == "Operation failed") "Failed to start service discovery" else error
@@ -828,6 +838,19 @@ class GattConnectionManager(
                     gatt.discoverServices()
                 }
             }
+        }
+    }
+
+    /**
+     * Clears the stack's cache of [gatt]'s services. BluetoothGatt.refresh is
+     * hidden, so it is reached by reflection, and a platform without it keeps
+     * its cache.
+     */
+    private fun refreshCache(gatt: BluetoothGatt) {
+        try {
+            gatt.javaClass.getMethod("refresh").invoke(gatt)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not clear the service cache: ${e.message}")
         }
     }
 
