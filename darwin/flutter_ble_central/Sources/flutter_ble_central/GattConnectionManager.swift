@@ -720,9 +720,20 @@ final class GattConnectionManager: NSObject {
         connections.removeValue(forKey: peripheral.identifier)
     }
 
-    // Nothing tears the connections down by hand. Unlike WinRT, Core Bluetooth
-    // drops what a central manager holds when the manager itself goes away, and
-    // this one lives as long as the plugin does.
+    /// Core Bluetooth drops every connection when Bluetooth goes off or resets,
+    /// without reporting a disconnect for any of them, so they are torn down here.
+    func handleBluetoothUnavailable() {
+        for (identifier, connection) in connections {
+            connection.timeout?.cancel()
+            publishState(connection, .disconnected)
+            failOutstanding(identifier, "Bluetooth is no longer available")
+        }
+        connections.removeAll()
+    }
+
+    // No deinit teardown is needed. Unlike WinRT, Core Bluetooth drops what a
+    // central manager holds when the manager itself goes away, and this one
+    // lives as long as the plugin does.
 }
 
 // MARK: - CBPeripheralDelegate

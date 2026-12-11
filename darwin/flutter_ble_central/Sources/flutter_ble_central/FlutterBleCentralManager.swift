@@ -112,6 +112,9 @@ final class FlutterBleCentralManager {
         centralManagerDelegate.onRestore = { peripherals in
             gatt.restore(peripherals)
         }
+        centralManagerDelegate.onUnavailable = {
+            gatt.handleBluetoothUnavailable()
+        }
 
         var options: [String: Any] = [:]
 #if os(iOS)
