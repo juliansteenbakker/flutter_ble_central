@@ -74,6 +74,22 @@ std::string DescribeStatus(GattCommunicationStatus status) {
   }
 }
 
+// Answers a failure from the UI thread. A handler may run on the thread pool
+// and cannot co_await, so it hands the reply here; it is dropped if the manager
+// has gone by then.
+winrt::fire_and_forget ReplyError(std::shared_ptr<std::atomic_bool> lifetime,
+                                  winrt::apartment_context ui_thread,
+                                  MethodResult result, std::string code,
+                                  std::string message) {
+  try {
+    co_await ui_thread;
+    if (!lifetime->load()) co_return;
+    result->Error(code, message);
+  } catch (...) {
+    // An exception leaving here would take the process with it.
+  }
+}
+
 }  // namespace
 
 winrt::guid ParseUuid(const std::string& value) {
@@ -290,6 +306,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
   auto lifetime = alive_;
   auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
+  std::string failure;
 
   try {
     if (Find(key)) {
@@ -385,12 +402,22 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     if (device.ConnectionStatus() == BluetoothConnectionStatus::Connected) {
       PublishState(key, ConnectionState::Connected);
     }
+    co_return;
   } catch (const winrt::hresult_error& error) {
-    Close(key);
-    result->Error("CONNECTION_ERROR", winrt::to_string(error.message()));
+    failure = winrt::to_string(error.message());
   } catch (...) {
+    failure = "Failed to connect";
+  }
+
+  try {
+    // The exception may have surfaced on the thread pool, and teardown may
+    // have run while this call waited.
+    co_await ui_thread;
+    if (!lifetime->load()) co_return;
     Close(key);
-    result->Error("CONNECTION_ERROR", "Failed to connect");
+    result->Error("CONNECTION_ERROR", failure);
+  } catch (...) {
+    // An exception leaving here would take the process with it.
   }
 }
 
@@ -530,9 +557,11 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
     current->characteristics = std::move(characteristics);
     result->Success(EncodableValue(serialized));
   } catch (const winrt::hresult_error& error) {
-    result->Error("SERVICE_DISCOVERY_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "SERVICE_DISCOVERY_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("SERVICE_DISCOVERY_ERROR", "Failed to discover services");
+    ReplyError(lifetime, ui_thread, std::move(result), "SERVICE_DISCOVERY_ERROR",
+               "Failed to discover services");
   }
 }
 
@@ -573,9 +602,11 @@ winrt::fire_and_forget GattConnectionManager::ReadCharacteristic(
     }
     result->Success(ToEncodableBytes(bytes));
   } catch (const winrt::hresult_error& error) {
-    result->Error("READ_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "READ_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("READ_ERROR", "Failed to read the characteristic");
+    ReplyError(lifetime, ui_thread, std::move(result), "READ_ERROR",
+               "Failed to read the characteristic");
   }
 }
 
@@ -622,9 +653,11 @@ winrt::fire_and_forget GattConnectionManager::WriteCharacteristic(
     }
     result->Success();
   } catch (const winrt::hresult_error& error) {
-    result->Error("WRITE_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "WRITE_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("WRITE_ERROR", "Failed to write the characteristic");
+    ReplyError(lifetime, ui_thread, std::move(result), "WRITE_ERROR",
+               "Failed to write the characteristic");
   }
 }
 
@@ -710,9 +743,11 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
 
     result->Success();
   } catch (const winrt::hresult_error& error) {
-    result->Error("NOTIFICATION_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "NOTIFICATION_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("NOTIFICATION_ERROR", "Failed to change the notification");
+    ReplyError(lifetime, ui_thread, std::move(result), "NOTIFICATION_ERROR",
+               "Failed to change the notification");
   }
 }
 
@@ -786,9 +821,11 @@ winrt::fire_and_forget GattConnectionManager::ReadDescriptor(
     }
     result->Success(ToEncodableBytes(bytes));
   } catch (const winrt::hresult_error& error) {
-    result->Error("READ_DESCRIPTOR_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "READ_DESCRIPTOR_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("READ_DESCRIPTOR_ERROR", "Failed to read the descriptor");
+    ReplyError(lifetime, ui_thread, std::move(result), "READ_DESCRIPTOR_ERROR",
+               "Failed to read the descriptor");
   }
 }
 
@@ -833,9 +870,11 @@ winrt::fire_and_forget GattConnectionManager::WriteDescriptor(
     }
     result->Success();
   } catch (const winrt::hresult_error& error) {
-    result->Error("WRITE_DESCRIPTOR_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "WRITE_DESCRIPTOR_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("WRITE_DESCRIPTOR_ERROR", "Failed to write the descriptor");
+    ReplyError(lifetime, ui_thread, std::move(result), "WRITE_DESCRIPTOR_ERROR",
+               "Failed to write the descriptor");
   }
 }
 
@@ -899,9 +938,20 @@ winrt::fire_and_forget GattConnectionManager::CreateBond(uint64_t address,
     auto bonded = status == DevicePairingResultStatus::Paired ||
                   status == DevicePairingResultStatus::AlreadyPaired;
     if (on_bond_) on_bond_(key, bonded ? BondState::Bonded : BondState::None);
+    co_return;
   } catch (...) {
+    // Answered below; a handler cannot co_await.
+  }
+
+  try {
+    // The exception may have surfaced on the thread pool, and teardown may
+    // have run while the ceremony was out.
+    co_await ui_thread;
+    if (!lifetime->load()) co_return;
     if (!answered) result->Error("BOND_ERROR", "Failed to pair with the device");
     if (on_bond_) on_bond_(key, BondState::None);
+  } catch (...) {
+    // An exception leaving here would take the process with it.
   }
 }
 
@@ -936,9 +986,11 @@ winrt::fire_and_forget GattConnectionManager::RemoveBond(uint64_t address,
     result->Success();
     if (on_bond_) on_bond_(key, BondState::None);
   } catch (const winrt::hresult_error& error) {
-    result->Error("BOND_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "BOND_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("BOND_ERROR", "Failed to remove the bond");
+    ReplyError(lifetime, ui_thread, std::move(result), "BOND_ERROR",
+               "Failed to remove the bond");
   }
 }
 
@@ -958,9 +1010,11 @@ winrt::fire_and_forget GattConnectionManager::GetBondState(
     result->Success(flutter::EncodableValue(
         static_cast<int>(paired ? BondState::Bonded : BondState::None)));
   } catch (const winrt::hresult_error& error) {
-    result->Error("BOND_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "BOND_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("BOND_ERROR", "Failed to read the bond state");
+    ReplyError(lifetime, ui_thread, std::move(result), "BOND_ERROR",
+               "Failed to read the bond state");
   }
 }
 
@@ -997,9 +1051,11 @@ winrt::fire_and_forget GattConnectionManager::RequestMtu(uint64_t address,
     connection->mtu_settled = true;
     result->Success(flutter::EncodableValue(static_cast<int>(session.MaxPduSize())));
   } catch (const winrt::hresult_error& error) {
-    result->Error("MTU_ERROR", winrt::to_string(error.message()));
+    ReplyError(lifetime, ui_thread, std::move(result), "MTU_ERROR",
+               winrt::to_string(error.message()));
   } catch (...) {
-    result->Error("MTU_ERROR", "Failed to read the MTU");
+    ReplyError(lifetime, ui_thread, std::move(result), "MTU_ERROR",
+               "Failed to read the MTU");
   }
 }
 
