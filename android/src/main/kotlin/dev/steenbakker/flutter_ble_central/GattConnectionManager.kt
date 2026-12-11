@@ -163,7 +163,6 @@ class GattConnectionManager(
                         // A link that never came up reports no disconnect, so
                         // the client is closed here rather than in the callback.
                         close(address)
-                        onError?.invoke("Connection timeout")
                     }
                 }
                 connectionTimeouts[address] = timeoutRunnable
@@ -190,7 +189,7 @@ class GattConnectionManager(
             } catch (e: Exception) {
                 Log.e(TAG, "Error disconnecting: ${e.message}")
                 // No callback is coming, so report it and clean up here.
-                close(address)
+                close(address, disconnect = false)
             }
         }
     }
@@ -209,12 +208,14 @@ class GattConnectionManager(
      * sends no more callbacks for it, so nothing else will.
      */
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private fun close(address: String) {
+    private fun close(address: String, disconnect: Boolean = true) {
         val gatt = gattConnections[address] ?: return
-        try {
-            gatt.disconnect()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error disconnecting: ${e.message}")
+        if (disconnect) {
+            try {
+                gatt.disconnect()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error disconnecting: ${e.message}")
+            }
         }
         try {
             gatt.close()
