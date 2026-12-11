@@ -65,26 +65,26 @@ void main() {
     expect(await ble.requestDevice(services: ['ffe0']), isNull);
   });
 
-  test('reports Bluetooth turning off and on', () async {
+  test('reports an adapter disappearing and appearing', () async {
     final states = <CentralState>[];
     final subscription = ble.onCentralStateChanged.listen(states.add);
     await pumpEventQueue();
 
-    bluetooth.available = false;
+    bluetooth.hasAdapter = false;
     await pumpEventQueue();
-    bluetooth.available = true;
+    bluetooth.hasAdapter = true;
     await pumpEventQueue();
 
     expect(states, [
       CentralState.idle,
-      CentralState.poweredOff,
+      CentralState.unsupported,
       CentralState.idle,
     ]);
     await subscription.cancel();
   });
 
-  test('refuses to pick with Bluetooth off', () async {
-    bluetooth.available = false;
+  test('refuses to pick without an adapter', () async {
+    bluetooth.hasAdapter = false;
 
     await expectLater(
       ble.requestDevice(services: ['ffe0']),

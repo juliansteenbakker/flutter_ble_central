@@ -347,6 +347,8 @@ The web goes through Web Bluetooth, where the browser decides what a page may do
 - Only the services passed to `requestDevice`, as `services` or `optionalServices`,
   show up in `discoverServices`.
 - `requestMtu` reports 23, since Web Bluetooth does not expose the MTU.
+- `onCentralStateChanged` reports `unsupported` while the browser has no Bluetooth
+  adapter, but the web cannot report Bluetooth being turned on or off.
 - Pairing, `readRssi`, `requestConnectionPriority`, PHY, reliable write and the
   settings shortcuts throw `unsupported`.
 

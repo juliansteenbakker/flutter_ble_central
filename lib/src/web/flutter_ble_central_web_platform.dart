@@ -8,7 +8,6 @@ import 'package:web/web.dart' show DOMException, Event;
 
 // Values of the Dart enums that cross the channel.
 const _stateUnsupported = 1;
-const _statePoweredOff = 3;
 const _stateIdle = 4;
 const _permissionGranted = 0;
 const _permissionUnsupported = 6;
@@ -173,7 +172,7 @@ class BleCentralWebPlatform extends BleCentralPlatform {
       picked = await _api.requestDevice(options).toDart;
     } on Object catch (e) {
       // NotFoundError: the user closed the picker without choosing, or the
-      // browser could not show it because Bluetooth is off.
+      // browser has no Bluetooth adapter to show it for.
       if (_isNotFound(e) && !_mentionsAdapter(e) && await _available()) {
         return null;
       }
@@ -200,11 +199,9 @@ class BleCentralWebPlatform extends BleCentralPlatform {
       _available().then(
         (on) => _publish(
           'ble_state_changed',
-          _bluetooth == null
-              ? _stateUnsupported
-              : on
-                  ? _stateIdle
-                  : _statePoweredOff,
+          // The browser reports whether there is an adapter, not whether it
+          // is powered on.
+          on ? _stateIdle : _stateUnsupported,
         ),
       ),
     );
