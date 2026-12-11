@@ -292,6 +292,10 @@ Windows differs in a few places, because WinRT does not expose the same controls
 - `connect` ignores its `timeout`. There is no attempt to give up on: the radio
   is asked to hold the link open and keeps trying until `disconnect`. Android and
   Apple both stop after `timeout` seconds.
+- `disconnect` lets go of the link rather than dropping it, since WinRT has no
+  call for that. Windows drops it a few seconds later, once nothing uses it, so
+  the peripheral sees the central leave late, and a `connect` before then picks
+  the same link up again.
 - `requestMtu` reports the MTU the connection negotiated; the size asked for is
   ignored, since Windows negotiates it itself. Right after connecting it waits up
   to a second for that negotiation, so it does not report the default of 23.
