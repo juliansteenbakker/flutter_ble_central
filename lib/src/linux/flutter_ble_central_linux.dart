@@ -95,7 +95,10 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         result = (await _tryAdapter())?.powered ?? false;
       case 'enableBluetooth':
         final adapter = await _tryAdapter();
-        if (adapter != null && !adapter.powered) await adapter.setPowered(true);
+        if (adapter != null && !adapter.powered) {
+          // Refused, for one when rfkill blocks the adapter.
+          await adapter.setPowered(true).catchError((_) {});
+        }
         result = adapter?.powered ?? false;
       case 'requestPermission' || 'hasPermission':
         // Access to BlueZ is granted by D-Bus policy, not asked for.
@@ -103,7 +106,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
             ? _permissionGranted
             : _permissionUnsupported;
       case 'start':
-        result = await _startScan(args);
+        result = await _guard('startScan', () => _startScan(args));
       case 'stop':
         await _stopScan();
         result = _permissionReady;
@@ -111,49 +114,52 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         await _connectOnce(address(), args['timeout'] as int? ?? 15);
         result = null;
       case 'disconnect':
-        await _disconnect(address());
+        await _guard('CONNECTION_ERROR', () => _disconnect(address()));
         result = null;
       case 'getConnectionState':
         final device = await _device(address());
         result =
             device?.connected ?? false ? _gattConnected : _gattDisconnected;
       case 'discoverServices':
-        result =
-            await _peripheral(address(), 'SERVICE_DISCOVERY_ERROR').discover();
+        final peripheral = _peripheral(address(), 'SERVICE_DISCOVERY_ERROR');
+        result = await _guard('SERVICE_DISCOVERY_ERROR', peripheral.discover);
       case 'readCharacteristic':
-        result = await _peripheral(address()).read(
+        result = await _peripheral(address(), 'READ_ERROR').read(
           _characteristic(args),
         );
       case 'writeCharacteristic':
-        await _peripheral(address()).write(
+        await _peripheral(address(), 'WRITE_ERROR').write(
           _characteristic(args),
           args['value']! as Uint8List,
           withoutResponse: args['withoutResponse'] as bool? ?? false,
         );
         result = null;
       case 'setCharacteristicNotification':
-        await _peripheral(address()).setNotification(
+        await _peripheral(address(), 'NOTIFICATION_ERROR').setNotification(
           _characteristic(args),
           enable: args['enable']! as bool,
         );
         result = null;
       case 'readDescriptor':
-        result = await _peripheral(address()).read(_descriptor(args));
+        result = await _peripheral(address(), 'READ_DESCRIPTOR_ERROR')
+            .read(_descriptor(args));
       case 'writeDescriptor':
-        await _peripheral(address()).write(
+        await _peripheral(address(), 'WRITE_DESCRIPTOR_ERROR').write(
           _descriptor(args),
           args['value']! as Uint8List,
           withoutResponse: false,
         );
         result = null;
       case 'requestMtu':
-        result = await _peripheral(address()).mtu();
+        result = await _peripheral(address(), 'MTU_ERROR').mtu();
       case 'createBond':
         await _createBond(address());
         result = null;
       case 'removeBond':
         final device = await _device(address());
-        if (device != null) await device.adapter.removeDevice(device);
+        if (device != null) {
+          await _guard('BOND_ERROR', () => device.adapter.removeDevice(device));
+        }
         _peripherals.remove(address())?.close();
         _publish('bond_state', {'address': address(), 'bondState': _bondNone});
         result = null;
@@ -167,6 +173,17 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         );
     }
     return result as T?;
+  }
+
+  /// Runs [body], reporting what BlueZ or a wait throws as [code].
+  static Future<R> _guard<R>(String code, Future<R> Function() body) async {
+    try {
+      return await body();
+    } on PlatformException {
+      rethrow;
+    } on Object catch (e) {
+      throw PlatformException(code: code, message: '$e');
+    }
   }
 
   Future<BlueZClient> _client0() {
@@ -451,7 +468,8 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
 
   Future<void> _connect(String address, int timeoutSeconds) async {
     final timeout = Duration(seconds: timeoutSeconds);
-    final device = await _device(address) ?? await _discover(address, timeout);
+    final device = await _device(address) ??
+        await _guard('CONNECTION_ERROR', () => _discover(address, timeout));
     if (device == null) {
       throw PlatformException(
         code: 'CONNECTION_ERROR',
@@ -767,11 +785,11 @@ class _Peripheral {
     return mtu;
   }
 
-  DBusRemoteObject _object(_Key key) {
+  DBusRemoteObject _object(_Key key, String code) {
     final path = _paths[key];
     if (path == null) {
       throw PlatformException(
-        code: 'NOT_FOUND',
+        code: code,
         message: '${key.descriptor ?? key.characteristic} was not discovered; '
             'call discoverServices first',
       );
@@ -783,8 +801,10 @@ class _Peripheral {
       key.descriptor == null ? _characteristicInterface : _descriptorInterface;
 
   Future<Uint8List> read(_Key key) async {
+    final code =
+        key.descriptor == null ? 'READ_ERROR' : 'READ_DESCRIPTOR_ERROR';
     try {
-      final result = await _object(key).callMethod(
+      final result = await _object(key, code).callMethod(
         _interface(key),
         'ReadValue',
         [DBusDict.stringVariant({})],
@@ -792,7 +812,7 @@ class _Peripheral {
       );
       return Uint8List.fromList(result.returnValues[0].asByteArray().toList());
     } on DBusMethodResponseException catch (e) {
-      throw PlatformException(code: 'READ_ERROR', message: '$e');
+      throw PlatformException(code: code, message: '$e');
     }
   }
 
@@ -801,8 +821,10 @@ class _Peripheral {
     Uint8List value, {
     required bool withoutResponse,
   }) async {
+    final code =
+        key.descriptor == null ? 'WRITE_ERROR' : 'WRITE_DESCRIPTOR_ERROR';
     try {
-      await _object(key).callMethod(
+      await _object(key, code).callMethod(
         _interface(key),
         'WriteValue',
         [
@@ -815,7 +837,7 @@ class _Peripheral {
         replySignature: DBusSignature(''),
       );
     } on DBusMethodResponseException catch (e) {
-      throw PlatformException(code: 'WRITE_ERROR', message: '$e');
+      throw PlatformException(code: code, message: '$e');
     }
   }
 
@@ -825,7 +847,7 @@ class _Peripheral {
   /// `package:bluez` reports a notification as a changed property name only,
   /// so two that arrive together would read the same value.
   Future<void> setNotification(_Key key, {required bool enable}) async {
-    final object = _object(key);
+    final object = _object(key, 'NOTIFICATION_ERROR');
     if (!enable) {
       await _notifications.remove(key)?.cancel();
       await object
