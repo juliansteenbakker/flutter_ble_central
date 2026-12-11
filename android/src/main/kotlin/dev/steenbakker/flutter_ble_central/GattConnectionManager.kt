@@ -245,11 +245,11 @@ class GattConnectionManager(
         } catch (e: Exception) {
             Log.e(TAG, "Error closing: ${e.message}")
         }
+        forget(address)
         connectionStateHandler.publishConnectionState(
             address,
             BluetoothProfile.STATE_DISCONNECTED
         )
-        forget(address)
     }
 
     /**
@@ -640,9 +640,11 @@ class GattConnectionManager(
                         connectionStateHandler.publishConnectionState(address, newState)
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
-                        connectionStateHandler.publishConnectionState(address, newState)
+                        // Forgotten first, so a getConnectionState prompted by
+                        // the event no longer finds the closing client.
                         forget(address)
                         gatt.close()
+                        connectionStateHandler.publishConnectionState(address, newState)
                     }
                 }
             }
