@@ -49,6 +49,11 @@ class BleCentralWebPlatform extends BleCentralPlatform {
   Future<T?> invokeMethod<T>(String method, [Object? arguments]) async {
     final args = arguments is Map ? arguments : const <Object?, Object?>{};
     _Device device() => _device(args['address']! as String);
+    Future<R> gatt<R>(Future<R> Function(_Device device) operation) {
+      final target = device();
+      return target._queued(() => operation(target));
+    }
+
     final Object? result;
     switch (method) {
       case 'isSupported':
@@ -72,28 +77,34 @@ class BleCentralWebPlatform extends BleCentralPlatform {
             ? _gattConnected
             : _gattDisconnected;
       case 'discoverServices':
-        result = await device().discover();
+        result = await gatt((device) => device.discover());
       case 'readCharacteristic':
-        result = await device().readCharacteristic(_key(args));
+        result = await gatt((device) => device.readCharacteristic(_key(args)));
       case 'writeCharacteristic':
-        await device().writeCharacteristic(
-          _key(args),
-          args['value']! as Uint8List,
-          withoutResponse: args['withoutResponse'] as bool? ?? false,
+        await gatt(
+          (device) => device.writeCharacteristic(
+            _key(args),
+            args['value']! as Uint8List,
+            withoutResponse: args['withoutResponse'] as bool? ?? false,
+          ),
         );
         result = null;
       case 'setCharacteristicNotification':
-        await device().setNotification(
-          _key(args),
-          enable: args['enable']! as bool,
+        await gatt(
+          (device) => device.setNotification(
+            _key(args),
+            enable: args['enable']! as bool,
+          ),
         );
         result = null;
       case 'readDescriptor':
-        result = await device().readDescriptor(_key(args));
+        result = await gatt((device) => device.readDescriptor(_key(args)));
       case 'writeDescriptor':
-        await device().writeDescriptor(
-          _key(args),
-          args['value']! as Uint8List,
+        await gatt(
+          (device) => device.writeDescriptor(
+            _key(args),
+            args['value']! as Uint8List,
+          ),
         );
         result = null;
       case 'requestMtu':
@@ -145,23 +156,18 @@ class BleCentralWebPlatform extends BleCentralPlatform {
     ];
     final namePrefix = args['namePrefix'] as String?;
     final acceptAll = args['acceptAllDevices'] as bool? ?? false;
+    final usable = {...services, ...optional}.map((s) => s.toJS).toList().toJS;
+    // A device matches when it passes any one filter, but all of a filter.
     final options = acceptAll
-        ? RequestDeviceOptions(
-            acceptAllDevices: true,
-            optionalServices:
-                [...services, ...optional].map((s) => s.toJS).toList().toJS,
-          )
+        ? RequestDeviceOptions(acceptAllDevices: true, optionalServices: usable)
         : RequestDeviceOptions(
             filters: [
-              if (services.isNotEmpty)
-                BluetoothLEScanFilter(
-                  services: services.map((s) => s.toJS).toList().toJS,
-                  namePrefix: namePrefix,
-                ),
-              if (services.isEmpty && namePrefix != null)
+              for (final service in services)
+                BluetoothLEScanFilter(services: [service.toJS].toJS),
+              if (namePrefix != null)
                 BluetoothLEScanFilter(namePrefix: namePrefix),
             ].toJS,
-            optionalServices: optional.map((s) => s.toJS).toList().toJS,
+            optionalServices: usable,
           );
 
     final BluetoothDevice picked;
@@ -225,6 +231,7 @@ class _Device {
   final Map<_Key, BluetoothRemoteGATTCharacteristic> _characteristics = {};
   final Map<_Key, BluetoothRemoteGATTDescriptor> _descriptors = {};
   final Map<_Key, JSFunction> _listeners = {};
+  Future<void> _pending = Future.value();
 
   String get address => _device.id;
 
@@ -259,6 +266,14 @@ class _Device {
 
   void disconnect() => _device.gatt?.disconnect();
 
+  /// Runs [operation] once the ones before it are done; the browser rejects a
+  /// GATT operation while another is in progress.
+  Future<T> _queued<T>(Future<T> Function() operation) {
+    final result = _pending.then((_) => operation());
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   void _clear() {
     for (final MapEntry(:key, value: listener) in _listeners.entries) {
       _characteristics[key]
@@ -278,7 +293,9 @@ class _Device {
       if (_isNotFound(e)) return [];
       throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
     }
-    _clear();
+    // Collected apart, so a failure leaves the previous discovery in place.
+    final found = <_Key, BluetoothRemoteGATTCharacteristic>{};
+    final foundDescriptors = <_Key, BluetoothRemoteGATTDescriptor>{};
     final result = <Object?>[];
     for (final service in services) {
       final characteristics = <Object?>[];
@@ -288,10 +305,10 @@ class _Device {
           characteristic: characteristic.uuid,
           descriptor: null,
         );
-        _characteristics.putIfAbsent(key, () => characteristic);
+        found.putIfAbsent(key, () => characteristic);
         final descriptors = <Object?>[];
         for (final descriptor in await _all(characteristic.getDescriptors())) {
-          _descriptors.putIfAbsent(
+          foundDescriptors.putIfAbsent(
             (
               service: service.uuid,
               characteristic: characteristic.uuid,
@@ -327,6 +344,17 @@ class _Device {
         'isPrimary': service.isPrimary,
         'characteristics': characteristics,
       });
+    }
+    // Notifications stay started, so their listeners move to the new objects.
+    final listening = Map.of(_listeners);
+    _clear();
+    _characteristics.addAll(found);
+    _descriptors.addAll(foundDescriptors);
+    for (final MapEntry(:key, value: listener) in listening.entries) {
+      final characteristic = _characteristics[key];
+      if (characteristic == null) continue;
+      characteristic.addEventListener('characteristicvaluechanged', listener);
+      _listeners[key] = listener;
     }
     return result;
   }
@@ -403,7 +431,7 @@ class _Device {
       }
       if (!_listeners.containsKey(plain)) {
         final listener = ((Event _) {
-          final value = characteristic.value;
+          final value = _characteristics[plain]?.value;
           if (value == null) return;
           _owner._publish('characteristic_value', {
             'address': address,
