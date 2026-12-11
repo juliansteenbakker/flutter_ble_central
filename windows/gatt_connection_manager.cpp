@@ -250,6 +250,7 @@ ConnectionState GattConnectionManager::GetConnectionState(
     uint64_t address) const {
   const auto* connection = Find(std::to_string(address));
   if (!connection) return ConnectionState::Disconnected;
+  if (connection->pending) return ConnectionState::Connecting;
   try {
     return connection->device && connection->device.ConnectionStatus() ==
                                      BluetoothConnectionStatus::Connected
@@ -306,7 +307,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
         result->Error("CONNECTION_ERROR", "Already connected to device");
         co_return;
       }
-      auto connecting = existing->state == ConnectionState::Connecting;
+      auto connecting = existing->pending || existing->state == ConnectionState::Connecting;
       if (connecting) {
         result->Error("CONNECTION_ERROR", "Already connecting to device");
         co_return;
@@ -319,6 +320,16 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
       Close(key);
     }
 
+    // Recorded before the first wait, so a disconnect in the meantime has an
+    // attempt to cancel, and getConnectionState can see it.
+    token = ++next_token_;
+    connections_[key].token = token;
+    connections_[key].pending = true;
+    auto cancelled = [this, &key, token] {
+      auto* connection = Find(key);
+      return !connection || connection->token != token;
+    };
+
     // Windows has no explicit connect. Resolving the device and holding a
     // session open with MaintainConnection is what brings the link up, and the
     // radio reports it through ConnectionStatusChanged.
@@ -326,7 +337,13 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     co_await ui_thread;
     if (!lifetime->load()) co_return;
 
+    if (cancelled()) {
+      if (device) device.Close();
+      result->Error("CONNECTION_ERROR", "Disconnected before the connection was made");
+      co_return;
+    }
     if (!device) {
+      connections_.erase(key);
       result->Error("CONNECTION_ERROR",
                     "No peripheral with that address is in range");
       co_return;
@@ -336,20 +353,19 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     co_await ui_thread;
     if (!lifetime->load()) co_return;
 
-    // Another connect landed while this one was in flight. The session opened
-    // here is dropped rather than left holding the link.
-    if (Find(key)) {
-      session.MaintainConnection(false);
+    // Cancelled while the session opened; it is dropped rather than left
+    // holding the link.
+    if (cancelled()) {
       session.Close();
-      result->Error("CONNECTION_ERROR", "Already connected to device");
+      device.Close();
+      result->Error("CONNECTION_ERROR", "Disconnected before the connection was made");
       co_return;
     }
 
-    Connection connection;
+    auto& connection = *Find(key);
+    connection.pending = false;
     connection.device = device;
     connection.session = session;
-    connection.token = token = ++next_token_;
-    connection.state = ConnectionState::Disconnected;
 
     // Windows negotiates the MTU on its own after the link comes up; this is
     // the only way to hear about it. Subscribed before the link is asked for,
@@ -368,7 +384,6 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // A link another app already holds has negotiated before this one saw it.
     auto negotiated = static_cast<int>(session.MaxPduSize());
     connection.mtu_settled = negotiated > 23;
-    connections_[key] = std::move(connection);
     if (negotiated > 23) PublishMtu(key, negotiated);
 
     answered = true;
@@ -392,8 +407,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     if (!lifetime->load()) co_return;
 
     // Closed, or reconnected under the same address, while the request was out.
-    auto* still = Find(key);
-    if (!still || still->token != token) co_return;
+    if (cancelled()) co_return;
 
     // ConnectionStatusChanged reports the link coming up, but it has often
     // already fired by the time the request resolves.
@@ -452,7 +466,7 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
 
   try {
     auto* connection = Find(key);
-    if (!connection) {
+    if (!connection || !connection->device) {
       result->Error("SERVICE_DISCOVERY_ERROR", "Device not connected");
       co_return;
     }

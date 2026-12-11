@@ -166,6 +166,10 @@ class GattConnectionManager {
     };
     std::map<std::string, Subscription> subscriptions;
 
+    // A connect that has not opened its session yet. The entry exists so a
+    // disconnect can cancel it; device and session are still null.
+    bool pending = false;
+
     // The last state published, so only changes are sent.
     ConnectionState state = ConnectionState::Disconnected;
 
