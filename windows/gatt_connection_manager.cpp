@@ -289,6 +289,7 @@ winrt::fire_and_forget GattConnectionManager::OnConnectionStatusChanged(
 winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
                                                       MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
   // The entry this call made, so the failure path tears down only that one,
   // and whether Dart has its answer already.
@@ -306,7 +307,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // session open with MaintainConnection is what brings the link up, and the
     // radio reports it through ConnectionStatusChanged.
     auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (!device) {
@@ -316,7 +317,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     }
 
     auto session = co_await GattSession::FromDeviceIdAsync(device.BluetoothDeviceId());
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // Another connect landed while this one was in flight. The session opened
@@ -371,7 +372,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // for its database. Without this a connect to an unpaired peripheral sits
     // in connecting until it times out, and the peripheral never sees it.
     co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // Closed, or reconnected under the same address, while the request was out.
@@ -391,8 +392,9 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
   if (!failure) co_return;
 
   try {
-    // The exception may have surfaced on the thread pool.
-    co_await ui_thread_;
+    // The exception may have surfaced on the thread pool. The apartment is a
+    // copy, since teardown may have run while this call waited.
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // A disconnect and a new connect may have replaced this call's entry while
