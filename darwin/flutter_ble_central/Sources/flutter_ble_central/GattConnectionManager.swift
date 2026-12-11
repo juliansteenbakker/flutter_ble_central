@@ -67,7 +67,8 @@ final class GattConnectionManager: NSObject {
         }
     }
 
-    private let centralManager: CBCentralManager
+    /// Set by `attach`, since the central manager is created after this.
+    private var centralManager: CBCentralManager!
     private let queue: DispatchQueue
 
     private let connectionStateHandler: ConnectionEventHandler
@@ -78,24 +79,31 @@ final class GattConnectionManager: NSObject {
     /// silently if nothing else does.
     private var connections: [UUID: Connection] = [:]
 
-    private var readResults: [OperationKey: FlutterResult] = [:]
-    private var writeResults: [OperationKey: FlutterResult] = [:]
-    private var notifyResults: [OperationKey: FlutterResult] = [:]
-    private var descriptorReadResults: [OperationKey: FlutterResult] = [:]
-    private var descriptorWriteResults: [OperationKey: FlutterResult] = [:]
-    private var rssiResults: [UUID: FlutterResult] = [:]
+    /// Queued per target, oldest first: Core Bluetooth answers the operations on
+    /// one characteristic in the order they went in, so a second call before the
+    /// first is answered waits behind it instead of taking its place.
+    private var readResults: [OperationKey: [FlutterResult]] = [:]
+    private var writeResults: [OperationKey: [FlutterResult]] = [:]
+    private var notifyResults: [OperationKey: [FlutterResult]] = [:]
+    private var descriptorReadResults: [OperationKey: [FlutterResult]] = [:]
+    private var descriptorWriteResults: [OperationKey: [FlutterResult]] = [:]
+    private var rssiResults: [UUID: [FlutterResult]] = [:]
 
     init(
-        centralManager: CBCentralManager,
         queue: DispatchQueue,
         connectionStateHandler: ConnectionEventHandler,
         characteristicValueHandler: ConnectionEventHandler
     ) {
-        self.centralManager = centralManager
         self.queue = queue
         self.connectionStateHandler = connectionStateHandler
         self.characteristicValueHandler = characteristicValueHandler
         super.init()
+    }
+
+    /// Hands over the central manager. Set on `queue`, so that every call from
+    /// Dart, which is queued after it, finds it there.
+    func attach(_ centralManager: CBCentralManager) {
+        queue.async { self.centralManager = centralManager }
     }
 
     // MARK: - Helpers
@@ -126,7 +134,9 @@ final class GattConnectionManager: NSObject {
     /// - Returns: The parsed uuid, or nil when it is not one.
     static func parseUuid(_ value: String) -> CBUUID? {
         let hex = value.replacingOccurrences(of: "-", with: "").lowercased()
-        guard hex.allSatisfy({ $0.isHexDigit }) else { return nil }
+        // `isHexDigit` also accepts the fullwidth digits and letters, which
+        // `CBUUID(string:)` does not.
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
 
         let full: String
         switch hex.count {
@@ -157,6 +167,23 @@ final class GattConnectionManager: NSObject {
         DispatchQueue.main.async {
             result(FlutterError(code: code, message: message, details: nil))
         }
+    }
+
+    private static func enqueue<Key: Hashable>(
+        _ result: @escaping FlutterResult, _ key: Key,
+        _ results: inout [Key: [FlutterResult]]
+    ) {
+        results[key, default: []].append(result)
+    }
+
+    /// Takes the oldest result waiting on `key`.
+    private static func dequeue<Key: Hashable>(
+        _ key: Key, _ results: inout [Key: [FlutterResult]]
+    ) -> FlutterResult? {
+        guard var waiting = results[key], !waiting.isEmpty else { return nil }
+        let result = waiting.removeFirst()
+        results[key] = waiting.isEmpty ? nil : waiting
+        return result
     }
 
     /// The peripheral behind an address Dart sent, whether it is one this plugin
@@ -191,35 +218,13 @@ final class GattConnectionManager: NSObject {
     /// Answers everything still outstanding against a peripheral, so that a
     /// disconnect never leaves a Dart future hanging.
     private func failOutstanding(_ identifier: UUID, _ message: String) {
-        // The keys are taken first: each result is removed from the dictionary it
-        // came out of, which is not something to do while iterating it.
-        for key in readResults.keys.filter({ $0.peripheral == identifier }) {
-            if let result = readResults.removeValue(forKey: key) {
-                fail(result, "READ_ERROR", message)
-            }
-        }
-        for key in writeResults.keys.filter({ $0.peripheral == identifier }) {
-            if let result = writeResults.removeValue(forKey: key) {
-                fail(result, "WRITE_ERROR", message)
-            }
-        }
-        for key in notifyResults.keys.filter({ $0.peripheral == identifier }) {
-            if let result = notifyResults.removeValue(forKey: key) {
-                fail(result, "NOTIFICATION_ERROR", message)
-            }
-        }
-        for key in descriptorReadResults.keys.filter({ $0.peripheral == identifier }) {
-            if let result = descriptorReadResults.removeValue(forKey: key) {
-                fail(result, "READ_DESCRIPTOR_ERROR", message)
-            }
-        }
-        for key in descriptorWriteResults.keys.filter({ $0.peripheral == identifier }) {
-            if let result = descriptorWriteResults.removeValue(forKey: key) {
-                fail(result, "WRITE_DESCRIPTOR_ERROR", message)
-            }
-        }
+        failAll(&readResults, identifier, "READ_ERROR", message)
+        failAll(&writeResults, identifier, "WRITE_ERROR", message)
+        failAll(&notifyResults, identifier, "NOTIFICATION_ERROR", message)
+        failAll(&descriptorReadResults, identifier, "READ_DESCRIPTOR_ERROR", message)
+        failAll(&descriptorWriteResults, identifier, "WRITE_DESCRIPTOR_ERROR", message)
 
-        if let result = rssiResults.removeValue(forKey: identifier) {
+        for result in rssiResults.removeValue(forKey: identifier) ?? [] {
             fail(result, "RSSI_ERROR", message)
         }
         if let connection = connections[identifier],
@@ -230,12 +235,30 @@ final class GattConnectionManager: NSObject {
         }
     }
 
+    private func failAll(
+        _ results: inout [OperationKey: [FlutterResult]], _ identifier: UUID,
+        _ code: String, _ message: String
+    ) {
+        // The keys are taken first: each entry is removed from the dictionary it
+        // came out of, which is not something to do while iterating it.
+        for key in results.keys.filter({ $0.peripheral == identifier }) {
+            for result in results.removeValue(forKey: key) ?? [] {
+                fail(result, code, message)
+            }
+        }
+    }
+
     // MARK: - Connection
 
     func connect(address: String, timeout: Int, result: @escaping FlutterResult) {
         queue.async { [weak self] in
             guard let self = self else { return }
 
+            // Core Bluetooth ignores the request then, so it would sit in connecting.
+            guard self.centralManager.state == .poweredOn else {
+                self.fail(result, "CONNECTION_ERROR", "Bluetooth is not powered on")
+                return
+            }
             guard let peripheral = self.peripheral(for: address) else {
                 self.fail(result, "CONNECTION_ERROR",
                           "No peripheral with that identifier is known; scan for it first")
@@ -358,7 +381,7 @@ final class GattConnectionManager: NSObject {
                 self.fail(result, "RSSI_ERROR", "Device not connected")
                 return
             }
-            self.rssiResults[identifier] = result
+            GattConnectionManager.enqueue(result, identifier, &self.rssiResults)
             connection.peripheral.readRSSI()
         }
     }
@@ -462,7 +485,7 @@ final class GattConnectionManager: NSObject {
                 return
             }
             let key = OperationKey(identifier, serviceUuid, characteristicUuid)
-            self.readResults[key] = result
+            GattConnectionManager.enqueue(result, key, &self.readResults)
             connection.peripheral.readValue(for: characteristic)
         }
     }
@@ -506,7 +529,7 @@ final class GattConnectionManager: NSObject {
             }
 
             let key = OperationKey(identifier, serviceUuid, characteristicUuid)
-            self.writeResults[key] = result
+            GattConnectionManager.enqueue(result, key, &self.writeResults)
             connection.peripheral.writeValue(
                 value, for: characteristic, type: .withResponse
             )
@@ -539,7 +562,7 @@ final class GattConnectionManager: NSObject {
                 return
             }
             let key = OperationKey(identifier, serviceUuid, characteristicUuid)
-            self.notifyResults[key] = result
+            GattConnectionManager.enqueue(result, key, &self.notifyResults)
             connection.peripheral.setNotifyValue(enable, for: characteristic)
         }
     }
@@ -569,7 +592,7 @@ final class GattConnectionManager: NSObject {
             let key = OperationKey(
                 identifier, serviceUuid, characteristicUuid, descriptorUuid
             )
-            self.descriptorReadResults[key] = result
+            GattConnectionManager.enqueue(result, key, &self.descriptorReadResults)
             connection.peripheral.readValue(for: descriptor)
         }
     }
@@ -607,7 +630,7 @@ final class GattConnectionManager: NSObject {
             let key = OperationKey(
                 identifier, serviceUuid, characteristicUuid, descriptorUuid
             )
-            self.descriptorWriteResults[key] = result
+            GattConnectionManager.enqueue(result, key, &self.descriptorWriteResults)
             connection.peripheral.writeValue(value, for: descriptor)
         }
     }
@@ -792,7 +815,7 @@ extension GattConnectionManager: CBPeripheralDelegate {
 
         // This one callback carries both a read that was asked for and a
         // notification that arrived on its own, so a pending read wins.
-        if let result = readResults.removeValue(forKey: key) {
+        if let result = GattConnectionManager.dequeue(key, &readResults) {
             if let error = error {
                 fail(result, "READ_ERROR", error.localizedDescription)
             } else {
@@ -821,7 +844,7 @@ extension GattConnectionManager: CBPeripheralDelegate {
             GattConnectionManager.fullUuid(service.uuid),
             GattConnectionManager.fullUuid(characteristic.uuid)
         )
-        guard let result = writeResults.removeValue(forKey: key) else { return }
+        guard let result = GattConnectionManager.dequeue(key, &writeResults) else { return }
         if let error = error {
             fail(result, "WRITE_ERROR", error.localizedDescription)
         } else {
@@ -840,7 +863,7 @@ extension GattConnectionManager: CBPeripheralDelegate {
             GattConnectionManager.fullUuid(service.uuid),
             GattConnectionManager.fullUuid(characteristic.uuid)
         )
-        guard let result = notifyResults.removeValue(forKey: key) else { return }
+        guard let result = GattConnectionManager.dequeue(key, &notifyResults) else { return }
         if let error = error {
             fail(result, "NOTIFICATION_ERROR", error.localizedDescription)
         } else {
@@ -861,7 +884,7 @@ extension GattConnectionManager: CBPeripheralDelegate {
             GattConnectionManager.fullUuid(characteristic.uuid),
             GattConnectionManager.fullUuid(descriptor.uuid)
         )
-        guard let result = descriptorReadResults.removeValue(forKey: key) else { return }
+        guard let result = GattConnectionManager.dequeue(key, &descriptorReadResults) else { return }
         if let error = error {
             fail(result, "READ_DESCRIPTOR_ERROR", error.localizedDescription)
             return
@@ -882,7 +905,7 @@ extension GattConnectionManager: CBPeripheralDelegate {
             GattConnectionManager.fullUuid(characteristic.uuid),
             GattConnectionManager.fullUuid(descriptor.uuid)
         )
-        guard let result = descriptorWriteResults.removeValue(forKey: key) else { return }
+        guard let result = GattConnectionManager.dequeue(key, &descriptorWriteResults) else { return }
         if let error = error {
             fail(result, "WRITE_DESCRIPTOR_ERROR", error.localizedDescription)
         } else {
@@ -895,8 +918,9 @@ extension GattConnectionManager: CBPeripheralDelegate {
         didReadRSSI RSSI: NSNumber,
         error: Error?
     ) {
-        guard let result = rssiResults.removeValue(forKey: peripheral.identifier)
-        else { return }
+        guard let result = GattConnectionManager.dequeue(
+            peripheral.identifier, &rssiResults
+        ) else { return }
         if let error = error {
             fail(result, "RSSI_ERROR", error.localizedDescription)
         } else {
