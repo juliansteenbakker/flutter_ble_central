@@ -56,6 +56,17 @@ class MockBlueZ {
     return client;
   }
 
+  /// Changes the MTU of the link to [address].
+  Future<void> setMtu(String address, int mtu) async {
+    for (final echo in _adapter._devices[address]!._gatt.whereType<_Echo>()) {
+      echo._mtu = mtu;
+      await echo.emitPropertiesChanged(
+        _characteristicInterface,
+        changedProperties: {'MTU': DBusUint16(mtu)},
+      );
+    }
+  }
+
   /// Drops the link to [address], as if the peripheral went away.
   Future<void> dropLink(String address) =>
       _adapter._devices[address]!._disconnect();
@@ -289,6 +300,7 @@ class _Echo extends DBusObject {
   final DBusObjectPath _service;
   bool _notifying = false;
   List<int> _value = const [0];
+  int _mtu = 247;
 
   @override
   Map<String, Map<String, DBusValue>> get interfacesAndProperties => {
@@ -300,7 +312,7 @@ class _Echo extends DBusObject {
           'Flags': DBusArray.string(
             const ['read', 'write', 'write-without-response', 'notify'],
           ),
-          'MTU': const DBusUint16(247),
+          'MTU': DBusUint16(_mtu),
         },
       };
 

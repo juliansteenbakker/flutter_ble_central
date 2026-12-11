@@ -145,6 +145,32 @@ void main() {
     expect((await dropped).state, GattConnectionState.disconnected);
   });
 
+  test('reports the MTU in use', () async {
+    await connected();
+    await ble.discoverServices(_address);
+    final changed = ble.onMtuChanged.first;
+    await bluez.setMtu(_address, 185);
+
+    // The change reaches the plugin as a signal, so it is not there at once.
+    var mtu = 0;
+    for (var i = 0; i < 100 && mtu != 185; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      mtu = await ble.requestMtu(address: _address, mtu: 517);
+    }
+    expect(mtu, 185);
+    expect((await changed).mtu, 185);
+
+    final dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    await dropped;
+    await expectLater(
+      ble.requestMtu(address: _address, mtu: 517),
+      throwsA(
+        isA<PlatformException>().having((e) => e.code, 'code', 'MTU_ERROR'),
+      ),
+    );
+  });
+
   test('pairs and forgets a peripheral', () async {
     await connected();
     final bonds = ble.onBondStateChanged.map((e) => e.state).take(3).toList();

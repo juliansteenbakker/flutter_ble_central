@@ -593,6 +593,12 @@ class _Peripheral {
   }
 
   Future<int> mtu() async {
+    if (!device.connected) {
+      throw PlatformException(
+        code: 'MTU_ERROR',
+        message: 'Device not connected',
+      );
+    }
     var mtu = 23;
     for (final service in device.gattServices) {
       for (final characteristic in service.characteristics) {
