@@ -58,11 +58,34 @@ void main() {
       optionOf<JSArray<JSString>>(options, 'optionalServices')!
           .toDart
           .map((s) => s.toDart),
-      ['0000180a-0000-1000-8000-00805f9b34fb'],
+      [echoService, '0000180a-0000-1000-8000-00805f9b34fb'],
     );
 
     bluetooth.picks = false;
     expect(await ble.requestDevice(services: ['ffe0']), isNull);
+  });
+
+  test('lists devices with any of the services or the name prefix', () async {
+    await ble.requestDevice(services: ['ffe0', '180d'], namePrefix: 'Ec');
+
+    final filters =
+        optionOf<JSArray<JSObject>>(bluetooth.lastOptions!, 'filters')!.toDart;
+    expect(filters, hasLength(3));
+    expect(
+      [
+        for (final filter in filters.take(2))
+          optionOf<JSArray<JSString>>(filter, 'services')!
+              .toDart
+              .map((s) => s.toDart)
+              .toList(),
+      ],
+      [
+        [echoService],
+        ['0000180d-0000-1000-8000-00805f9b34fb'],
+      ],
+    );
+    expect(optionOf<JSString>(filters.last, 'namePrefix')?.toDart, 'Ec');
+    expect(optionOf<JSAny?>(filters.last, 'services'), isNull);
   });
 
   test('discovers, reads, writes and delivers every notification', () async {
@@ -184,6 +207,89 @@ void main() {
       ),
       code('WRITE_DESCRIPTOR_ERROR'),
     );
+  });
+
+  test('runs overlapping operations one after another', () async {
+    final address = await pickAndConnect();
+
+    await Future.wait([
+      ble.writeCharacteristic(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        value: Uint8List.fromList([3]),
+      ),
+      ble.readCharacteristic(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+      ),
+      ble.readDescriptor(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        descriptorUuid: '2901',
+      ),
+      ble.setCharacteristicNotification(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        enable: true,
+      ),
+    ]);
+  });
+
+  test('keeps notifying after the services are discovered again', () async {
+    final address = await pickAndConnect();
+    await ble.setCharacteristicNotification(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      enable: true,
+    );
+    await ble.discoverServices(address);
+
+    final values = ble.onCharacteristicValueChanged
+        .map((e) => e.value.toList())
+        .take(2)
+        .toList();
+    await ble.writeCharacteristic(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      value: Uint8List.fromList([1]),
+    );
+    expect(await values.timeout(const Duration(seconds: 2)), [
+      [1],
+      [2],
+    ]);
+  });
+
+  test('keeps notifying when discovering again fails', () async {
+    final address = await pickAndConnect();
+    await ble.setCharacteristicNotification(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      enable: true,
+    );
+    bluetooth.device.failsDiscovery = true;
+    await expectLater(ble.discoverServices(address), throwsA(anything));
+
+    final values = ble.onCharacteristicValueChanged
+        .map((e) => e.value.toList())
+        .take(2)
+        .toList();
+    await ble.writeCharacteristic(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      value: Uint8List.fromList([1]),
+    );
+    expect(await values.timeout(const Duration(seconds: 2)), [
+      [1],
+      [2],
+    ]);
   });
 
   test('reports a link the peripheral drops', () async {
