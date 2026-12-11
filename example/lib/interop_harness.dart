@@ -226,8 +226,10 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   StreamSubscription<CharacteristicValue>? _valueSub;
 
   String? _address;
-  late String _txUuid;
-  late String _rxUuid;
+  // The harness peripheral's own, until discovery says otherwise, so the
+  // link can still be watched when the data checks never got that far.
+  String _txUuid = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+  String _rxUuid = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 
   /// The combined read, write and notify characteristic, once discovery has
   /// found it. Null on a peripheral that predates it.
@@ -1340,6 +1342,10 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
         ]);
       } on Object catch (error) {
         emit('EVENT', ['link', 'retrying', _describe(error)]);
+        // A link that came up but failed later is still connected, and
+        // connecting again would only be refused, so it is closed first.
+        final stale = _address;
+        if (stale != null) await _closeLinkQuietly(stale);
         await Future<void>.delayed(const Duration(seconds: 3));
       }
     }
