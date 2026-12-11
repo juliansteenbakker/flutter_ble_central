@@ -172,7 +172,9 @@ class GattConnectionManager(
                 val timeoutRunnable = Runnable {
                     if (gattConnections.containsKey(address) &&
                         getConnectionState(address) != BluetoothProfile.STATE_CONNECTED) {
-                        disconnect(address)
+                        // A link that never came up reports no disconnect, so
+                        // the client is closed here rather than in the callback.
+                        close(address)
                     }
                 }
                 connectionTimeouts[address] = timeoutRunnable
@@ -200,18 +202,44 @@ class GattConnectionManager(
             } catch (e: Exception) {
                 Log.e(TAG, "Error disconnecting: ${e.message}")
                 // No callback is coming, so report it and clean up here.
-                try {
-                    gatt.close()
-                } catch (closeError: Exception) {
-                    Log.e(TAG, "Error closing: ${closeError.message}")
-                }
-                connectionStateHandler.publishConnectionState(
-                    address,
-                    BluetoothProfile.STATE_DISCONNECTED
-                )
-                forget(address)
+                close(address, disconnect = false)
             }
         }
+    }
+
+    /**
+     * Closes every connection without waiting for the stack to report it,
+     * for when Bluetooth turns off.
+     */
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun closeAll() {
+        gattConnections.keys.toList().forEach { close(it) }
+    }
+
+    /**
+     * Closes a connection and reports it disconnected. Once closed the stack
+     * sends no more callbacks for it, so nothing else will.
+     */
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun close(address: String, disconnect: Boolean = true) {
+        val gatt = gattConnections[address] ?: return
+        if (disconnect) {
+            try {
+                gatt.disconnect()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error disconnecting: ${e.message}")
+            }
+        }
+        try {
+            gatt.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing: ${e.message}")
+        }
+        connectionStateHandler.publishConnectionState(
+            address,
+            BluetoothProfile.STATE_DISCONNECTED
+        )
+        forget(address)
     }
 
     /**
