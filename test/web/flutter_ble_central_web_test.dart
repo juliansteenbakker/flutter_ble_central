@@ -120,8 +120,9 @@ void main() {
   test('gives up connecting after the timeout', () async {
     final device = await ble.requestDevice(services: ['ffe0']);
     bluetooth.device.connects = false;
-    final states =
-        ble.onConnectionStateChanged.map((e) => e.state).take(2).toList();
+    final states = <GattConnectionState>[];
+    final subscription =
+        ble.onConnectionStateChanged.listen((e) => states.add(e.state));
 
     await expectLater(
       ble.connect(address: device!.address, timeout: 1),
@@ -130,10 +131,12 @@ void main() {
             .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
       ),
     );
+    await pumpEventQueue();
     expect(
-      await states,
+      states,
       [GattConnectionState.connecting, GattConnectionState.disconnected],
     );
+    await subscription.cancel();
   });
 
   test('reports an undiscovered attribute with the code of the operation',

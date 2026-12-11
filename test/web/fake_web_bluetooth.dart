@@ -112,13 +112,30 @@ class _Server {
 
   bool get connected => _device._connected;
 
+  JSFunction? _abort;
+
   JSPromise<JSObject> connect() {
-    if (!_device.connects) return Completer<JSObject>().future.toJS;
+    if (!_device.connects) {
+      return JSPromise<JSObject>(
+        (JSFunction resolve, JSFunction reject) {
+          _abort = reject;
+        }.toJS,
+      );
+    }
     _device._connected = true;
     return Future.value(_device._server).toJS;
   }
 
-  void disconnect() => _device.dropLink();
+  /// Like Chrome, aborts a pending connect and only reports a link that was
+  /// up.
+  void disconnect() {
+    _abort?.callAsFunction(
+      null,
+      DOMException('Connection attempt aborted.', 'AbortError'),
+    );
+    _abort = null;
+    if (_device._connected) _device.dropLink();
+  }
 
   JSPromise<JSArray<JSObject>> getPrimaryServices() =>
       Future.value([createJSInteropWrapper(_Service(_device))].toJS).toJS;
