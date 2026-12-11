@@ -1525,7 +1525,9 @@ class FlutterBleCentralPlugin :
   }
 
   override fun onDetachedFromActivityForConfigChanges() {
-    onDetachedFromActivity()
+    // An open permission or enable dialog survives the recreation and answers
+    // the new activity, so its callers keep waiting for it.
+    detachActivity()
   }
 
   override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -1537,6 +1539,10 @@ class FlutterBleCentralPlugin :
     // refresh here left a scan running past a rotation without one.
     flutterBleCentralManager?.completePermissionRequest(CentralBluetoothState.Denied)
     flutterBleCentralManager?.completeEnableRequest(false)
+    detachActivity()
+  }
+
+  private fun detachActivity() {
     // Unregister lifecycle callbacks
     activityBinding?.activity?.application?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
     activityBinding = null
