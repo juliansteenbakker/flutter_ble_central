@@ -143,6 +143,33 @@ void main() {
     ]);
   });
 
+  test('keeps notifying when discovering again fails', () async {
+    final address = await pickAndConnect();
+    await ble.setCharacteristicNotification(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      enable: true,
+    );
+    bluetooth.device.failsDiscovery = true;
+    await expectLater(ble.discoverServices(address), throwsA(anything));
+
+    final values = ble.onCharacteristicValueChanged
+        .map((e) => e.value.toList())
+        .take(2)
+        .toList();
+    await ble.writeCharacteristic(
+      address: address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      value: Uint8List.fromList([1]),
+    );
+    expect(await values.timeout(const Duration(seconds: 2)), [
+      [1],
+      [2],
+    ]);
+  });
+
   test('reports a link the peripheral drops', () async {
     await pickAndConnect();
     final dropped = ble.onConnectionStateChanged.first;

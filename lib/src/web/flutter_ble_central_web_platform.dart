@@ -278,9 +278,9 @@ class _Device {
       if (_isNotFound(e)) return [];
       throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
     }
-    // Notifications stay started, so their listeners move to the new objects.
-    final listening = Map.of(_listeners);
-    _clear();
+    // Collected apart, so a failure leaves the previous discovery in place.
+    final found = <_Key, BluetoothRemoteGATTCharacteristic>{};
+    final foundDescriptors = <_Key, BluetoothRemoteGATTDescriptor>{};
     final result = <Object?>[];
     for (final service in services) {
       final characteristics = <Object?>[];
@@ -290,10 +290,10 @@ class _Device {
           characteristic: characteristic.uuid,
           descriptor: null,
         );
-        _characteristics.putIfAbsent(key, () => characteristic);
+        found.putIfAbsent(key, () => characteristic);
         final descriptors = <Object?>[];
         for (final descriptor in await _all(characteristic.getDescriptors())) {
-          _descriptors.putIfAbsent(
+          foundDescriptors.putIfAbsent(
             (
               service: service.uuid,
               characteristic: characteristic.uuid,
@@ -330,6 +330,11 @@ class _Device {
         'characteristics': characteristics,
       });
     }
+    // Notifications stay started, so their listeners move to the new objects.
+    final listening = Map.of(_listeners);
+    _clear();
+    _characteristics.addAll(found);
+    _descriptors.addAll(foundDescriptors);
     for (final MapEntry(:key, value: listener) in listening.entries) {
       final characteristic = _characteristics[key];
       if (characteristic == null) continue;
