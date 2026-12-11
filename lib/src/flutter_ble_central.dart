@@ -54,6 +54,7 @@ class FlutterBleCentral {
     final platform = BleCentralPlatform.instance;
     if (!identical(platform, _streamsFrom)) {
       _streamsFrom = platform;
+      _rawScanResult = null;
       _scanResult = null;
       _scanError = null;
       _centralState = null;
@@ -66,6 +67,9 @@ class FlutterBleCentral {
 
   BleCentralPlatform? _streamsFrom;
 
+  // One per channel: a second listen to a fresh event channel stream would
+  // take the events away from the first.
+  Stream<Object?>? _rawScanResult;
   Stream<ScanResult>? _scanResult;
   StreamTransformer<dynamic, ScanResult>? _scanResultTransformer;
 
@@ -89,6 +93,11 @@ class FlutterBleCentral {
   /// start Android would ignore, the sixth within 30 seconds, throws a
   /// [PlatformException] with code `scanThrottled` whose details are the
   /// milliseconds to wait.
+  ///
+  /// On Android it asks for the missing permissions first, and when Bluetooth
+  /// is off it shows the system dialog asking to turn it on, answering
+  /// [CentralBluetoothState.turnedOff] if the user declines. Without an
+  /// activity, as in a background service, nothing is asked.
   Future<CentralBluetoothState> start({
     ScanSettings? scanSettings,
     List<String>? serviceUuids,
@@ -182,17 +191,18 @@ class FlutterBleCentral {
     _scanResultTransformer ??= StreamTransformer.fromHandlers(
       handleData: handleData,
     );
-    _scanResult ??= _platform.events('scan_result').transform(
-          _scanResultTransformer!,
-        );
+    _scanResult ??= _scanResults.transform(_scanResultTransformer!);
 
     return _scanResult!;
   }
 
-  /// Returns Stream of MTU updates.
+  /// Returns Stream of scan failures, as Android `SCAN_FAILED_*` codes.
+  ///
+  /// On Windows a scan the radio ends by itself, because Bluetooth turned off
+  /// for example, is reported as `SCAN_FAILED_INTERNAL_ERROR` (3).
   Stream<int>? get onScanError {
     _syncStreams();
-    if (!hostIsAndroid) return null;
+    if (!hostIsAndroid && !hostIsWindows) return null;
     _scanResultTransformer ??= StreamTransformer.fromHandlers(
       handleData: handleData,
     );
@@ -207,10 +217,40 @@ class FlutterBleCentral {
   /// you'll be notified about changes in peripheral state.
   Stream<CentralState> get onCentralStateChanged {
     _syncStreams();
-    _centralState ??= _platform.events('ble_state_changed').map(
-          (dynamic event) => CentralState.values[event as int],
+    return _centralState ??= _replayLastState(
+      _platform.events('ble_state_changed').map(
+            (dynamic event) => CentralState.values[event as int],
+          ),
+    );
+  }
+
+  /// [source], which the platform tells the current state only when its first
+  /// listener arrives, with that state repeated to every later listener.
+  static Stream<CentralState> _replayLastState(Stream<CentralState> source) {
+    CentralState? last;
+    var listeners = 0;
+    final shared = source.map((state) => last = state);
+    return Stream<CentralState>.multi(
+      (controller) {
+        final current = last;
+        if (listeners > 0 && current != null) controller.add(current);
+        listeners++;
+        final subscription = shared.listen(
+          controller.add,
+          onError: controller.addError,
+          onDone: controller.close,
         );
-    return _centralState!;
+        controller
+          ..onPause = subscription.pause
+          ..onResume = subscription.resume
+          ..onCancel = () {
+            // The platform tells the next first listener afresh.
+            if (--listeners == 0) last = null;
+            return subscription.cancel();
+          };
+      },
+      isBroadcast: true,
+    );
   }
 
   /// Former name of [onCentralStateChanged].
@@ -222,8 +262,12 @@ class FlutterBleCentral {
 
   /// Returns Stream of MTU updates.
   Stream<dynamic> get onRawScanResult {
-    return _platform.events('scan_result');
+    _syncStreams();
+    return _scanResults;
   }
+
+  Stream<Object?> get _scanResults =>
+      _rawScanResult ??= _platform.events('scan_result');
 
   /// Returns Stream of connection state changes.
   ///
@@ -280,7 +324,9 @@ class FlutterBleCentral {
   /// Shows the browser's device picker and returns the device the user
   /// picked, or null when the picker was closed. Web only, where pages cannot
   /// scan; other platforms throw a [PlatformException] with code
-  /// `unsupported`. It needs a user gesture, such as a button press.
+  /// `unsupported`. It needs a user gesture, such as a button press. Without
+  /// a Bluetooth adapter it throws a [PlatformException] with code
+  /// `REQUEST_DEVICE_ERROR`.
   ///
   /// The picker lists devices advertising one of [services], or whose name
   /// starts with [namePrefix], or every device with [acceptAllDevices]. Only
@@ -522,8 +568,8 @@ class FlutterBleCentral {
 
   /// Read the RSSI of a connected device.
   ///
-  /// Android and Apple; Windows throws a [PlatformException] with code
-  /// `unsupported`.
+  /// Android and Apple; Windows and Linux throw a [PlatformException] with
+  /// code `unsupported`.
   ///
   /// [address] The device address
   /// Returns the RSSI value

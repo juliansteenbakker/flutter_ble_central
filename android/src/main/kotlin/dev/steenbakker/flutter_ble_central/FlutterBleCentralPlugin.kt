@@ -194,7 +194,8 @@ class FlutterBleCentralPlugin :
   /**
    * Handles all incoming method calls from Flutter.
    */
-  override fun onMethodCall(call: MethodCall, result: Result) {
+  override fun onMethodCall(call: MethodCall, reply: Result) {
+    val result = ReplyOnce(reply)
     if (flutterBleCentralManager == null || context == null) {
       safeResult(result) {
         result.error("Not initialized", "FlutterBleCentral is not correctly initialized", null)
@@ -251,7 +252,17 @@ class FlutterBleCentralPlugin :
     }
 
     val manager = flutterBleCentralManager!!
-    val onReady = { startScan(call, result) }
+    // This can run from a permission or enable dialog's result, where an
+    // exception would crash the app instead of reaching Flutter.
+    val onReady = {
+      try {
+        startScan(call, result)
+      } catch (e: IllegalArgumentException) {
+        safeResult(result) { result.error("INVALID_ARGUMENTS", e.message, null) }
+      } catch (e: Exception) {
+        safeResult(result) { result.error("startScan", e.message, null) }
+      }
+    }
     val onError = { state: CentralBluetoothState ->
       safeResult(result) { result.success(state.ordinal) }
     }
@@ -285,7 +296,8 @@ class FlutterBleCentralPlugin :
         scanSettings.setLegacy(it)
       }
       (arguments["phy"] as Int?)?.let {
-        scanSettings.setPhy(it)
+        // Dart's Phy.phyLeAllSupported is 4; Android's value for it is 255.
+        scanSettings.setPhy(if (it == 4) ScanSettings.PHY_LE_ALL_SUPPORTED else it)
       }
     }
 
@@ -356,6 +368,10 @@ class FlutterBleCentralPlugin :
     } catch (e: BluetoothOffException) {
       safeResult(result) {
         result.success(CentralBluetoothState.TurnedOff.ordinal)
+      }
+    } catch (e: IllegalArgumentException) {
+      safeResult(result) {
+        result.error("INVALID_ARGUMENTS", e.message, null)
       }
     } catch (e: Exception) {
       safeResult(result) {
@@ -495,11 +511,16 @@ class FlutterBleCentralPlugin :
         }
         return
       }
+      // Below Tiramisu this turns the adapter on without asking; from Tiramisu
+      // on that is not allowed and it stays off.
       flutterBleCentralManager!!.enableBluetooth(activity, null)
     }
 
     safeResult(result) {
-      result.success(true)
+      result.success(
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+          flutterBleCentralManager!!.isBluetoothEnabled()
+      )
     }
   }
 
@@ -634,25 +655,19 @@ class FlutterBleCentralPlugin :
     val autoConnect = args["autoConnect"] as? Boolean ?: false
     val timeout = args["timeout"] as? Int ?: 15
 
-    if (address == null) {
-      result.error("INVALID_ARGUMENTS", "Address is required", null)
+    if (address == null || !BluetoothAdapter.checkBluetoothAddress(address)) {
+      result.error("INVALID_ARGUMENTS", "A valid address is required", null)
       return
     }
 
-    gattConnectionManager?.connect(
-      context!!,
-      address,
-      autoConnect,
-      timeout,
-      onError = { error ->
-        safeResult(result) {
-          result.error("CONNECTION_ERROR", error, null)
-        }
-      }
-    )
-
+    // How the connection turns out is reported on the connection state stream.
+    val error = gattConnectionManager?.connect(context!!, address, autoConnect, timeout)
     safeResult(result) {
-      result.success(null)
+      if (error == null) {
+        result.success(null)
+      } else {
+        result.error("CONNECTION_ERROR", error, null)
+      }
     }
   }
 
@@ -693,11 +708,18 @@ class FlutterBleCentralPlugin :
     // them, so the scan is forgotten here and a new start begins cleanly.
     if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
       dropScan()
+      // Connections end with the adapter, but their callbacks often never come.
+      if (hasBluetoothConnectPermission()) gattConnectionManager?.closeAll()
     }
     val centralState = when (state) {
       BluetoothAdapter.STATE_OFF -> CentralState.poweredOff
       BluetoothAdapter.STATE_TURNING_OFF -> CentralState.poweredOff
       BluetoothAdapter.STATE_ON -> {
+        // Turned on some other way, such as from quick settings, the enable
+        // dialog would otherwise stay up and keep its callers waiting.
+        if (flutterBleCentralManager?.hasPendingEnableRequest() == true) {
+          flutterBleCentralManager?.finishEnableRequest(activityBinding?.activity)
+        }
         val hasPermissions = context?.let {
           flutterBleCentralManager?.hasRequiredPermissions(it)
         } ?: false
@@ -1133,19 +1155,20 @@ class FlutterBleCentralPlugin :
       return
     }
 
+    // The outcome of the bonding is published via event channel
     gattConnectionManager?.createBond(
       address,
+      onStarted = {
+        safeResult(result) {
+          result.success(null)
+        }
+      },
       onError = { error ->
         safeResult(result) {
           result.error("BOND_ERROR", error, null)
         }
       }
     )
-
-    // Return success immediately, bond state changes will be published via event channel
-    safeResult(result) {
-      result.success(null)
-    }
   }
 
   /**
@@ -1512,7 +1535,9 @@ class FlutterBleCentralPlugin :
   }
 
   override fun onDetachedFromActivityForConfigChanges() {
-    onDetachedFromActivity()
+    // An open permission or enable dialog survives the recreation and answers
+    // the new activity, so its callers keep waiting for it.
+    detachActivity()
   }
 
   override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -1524,6 +1549,10 @@ class FlutterBleCentralPlugin :
     // refresh here left a scan running past a rotation without one.
     flutterBleCentralManager?.completePermissionRequest(CentralBluetoothState.Denied)
     flutterBleCentralManager?.completeEnableRequest(false)
+    detachActivity()
+  }
+
+  private fun detachActivity() {
     // Unregister lifecycle callbacks
     activityBinding?.activity?.application?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
     activityBinding = null
@@ -1538,7 +1567,7 @@ class FlutterBleCentralPlugin :
     data: Intent?
   ): Boolean {
     if (requestCode == REQUEST_ENABLE_BT) {
-      flutterBleCentralManager?.completeEnableRequest(resultCode == Activity.RESULT_OK)
+      flutterBleCentralManager?.onEnableDialogResult(resultCode == Activity.RESULT_OK)
     }
     return true
   }

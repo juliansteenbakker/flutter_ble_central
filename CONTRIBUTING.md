@@ -48,6 +48,21 @@ CI builds the example app for Android, iOS, macOS, and Windows, since
 typechecks the Swift sources against the iOS and macOS deployment targets, which is
 what catches an Apple API used without an availability guard.
 
+### Before a release
+
+Run the interop harness on at least one pair of real devices, with
+flutter_ble_peripheral checked out next to this repository at the matching
+revision:
+
+```bash
+dart run tool/interop_test.dart --repeat 3 --manual
+```
+
+It runs the central half three times against one peripheral, then walks you
+through turning Bluetooth off and on at each end. It exits non-zero when any check
+fails and ends with a line such as `android -> ios: 61 passed, 0 failed, 3 skipped`;
+both apps' full output is under `.dart_tool/interop_test/`.
+
 ## Pull requests
 
 * Open feature/fix PRs against `develop`. Only hotfixes for an already-released
