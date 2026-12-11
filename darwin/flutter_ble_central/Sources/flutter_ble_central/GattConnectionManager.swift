@@ -129,7 +129,9 @@ final class GattConnectionManager: NSObject {
     /// - Returns: The parsed uuid, or nil when it is not one.
     static func parseUuid(_ value: String) -> CBUUID? {
         let hex = value.replacingOccurrences(of: "-", with: "").lowercased()
-        guard hex.allSatisfy({ $0.isHexDigit }) else { return nil }
+        // `isHexDigit` also accepts the fullwidth digits and letters, which
+        // `CBUUID(string:)` does not.
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
 
         let full: String
         switch hex.count {
@@ -247,6 +249,11 @@ final class GattConnectionManager: NSObject {
         queue.async { [weak self] in
             guard let self = self else { return }
 
+            // Core Bluetooth ignores the request then, so it would sit in connecting.
+            guard self.centralManager.state == .poweredOn else {
+                self.fail(result, "CONNECTION_ERROR", "Bluetooth is not powered on")
+                return
+            }
             guard let peripheral = self.peripheral(for: address) else {
                 self.fail(result, "CONNECTION_ERROR",
                           "No peripheral with that identifier is known; scan for it first")
