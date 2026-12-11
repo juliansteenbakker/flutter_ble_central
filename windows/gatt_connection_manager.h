@@ -206,9 +206,14 @@ class GattConnectionManager {
 
   // Follows the link, which is the only thing that reports a peripheral going
   // away on its own.
+  //
+  // This and the two below run off WinRT events, which can arrive while the
+  // manager is being destroyed, so they are handed the lifetime flag and the
+  // apartment instead of reading them off `this`.
   winrt::fire_and_forget OnConnectionStatusChanged(
       winrt::Windows::Devices::Bluetooth::BluetoothLEDevice sender,
-      winrt::Windows::Foundation::IInspectable args);
+      std::shared_ptr<std::atomic_bool> lifetime,
+      winrt::apartment_context ui_thread);
 
   // Registers the handler that forwards a characteristic's notifications.
   winrt::event_token Subscribe(
@@ -218,13 +223,17 @@ class GattConnectionManager {
 
   // Hands a notification to Dart. A ValueChanged arrives on the thread pool, so
   // this hops back before it touches anything.
-  winrt::fire_and_forget PublishValue(std::string address,
+  winrt::fire_and_forget PublishValue(std::shared_ptr<std::atomic_bool> lifetime,
+                                      winrt::apartment_context ui_thread,
+                                      std::string address,
                                       std::string service_uuid,
                                       std::string characteristic_uuid,
                                       std::vector<uint8_t> value);
 
   // Hands a new MTU to Dart, from the thread pool the same way.
-  winrt::fire_and_forget PublishMtu(std::string address, int mtu);
+  winrt::fire_and_forget PublishMtu(std::shared_ptr<std::atomic_bool> lifetime,
+                                    winrt::apartment_context ui_thread,
+                                    std::string address, int mtu);
 
   std::shared_ptr<std::atomic_bool> alive_;
   winrt::apartment_context ui_thread_;

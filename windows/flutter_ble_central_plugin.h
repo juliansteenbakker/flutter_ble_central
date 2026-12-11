@@ -122,9 +122,13 @@ class FlutterBleCentralPlugin : public flutter::Plugin, public flutter::StreamHa
   BluetoothLEAdvertisementWatcher bluetoothLEWatcher{ nullptr };
   winrt::event_token bluetoothLEWatcherReceivedToken;
   winrt::event_token bluetoothLEWatcherStoppedToken;
-  winrt::fire_and_forget BluetoothLEWatcher_Received(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args);
-  // Runs off a WinRT event, which can arrive while the plugin is being
-  // destroyed, so it is handed the lifetime flag and the apartment.
+  // These and OnRadioStateChanged run off WinRT events, which can arrive while
+  // the plugin is being destroyed, so they are handed the lifetime flag and the
+  // apartment instead of reading them off `this`.
+  winrt::fire_and_forget BluetoothLEWatcher_Received(
+      std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread,
+      BluetoothLEAdvertisementWatcher sender,
+      BluetoothLEAdvertisementReceivedEventArgs args);
   winrt::fire_and_forget BluetoothLEWatcher_Stopped(
       std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread,
       BluetoothLEAdvertisementWatcher sender,
@@ -169,7 +173,8 @@ class FlutterBleCentralPlugin : public flutter::Plugin, public flutter::StreamHa
   std::unique_ptr<flutter::StreamHandlerError<>> OnStateCancelInternal(
       const flutter::EncodableValue* arguments);
 
-  winrt::fire_and_forget OnRadioStateChanged(Radio sender, IInspectable args);
+  winrt::fire_and_forget OnRadioStateChanged(
+      std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread);
 
   // Publishes a state unless it is the one already reported, and remembers it
   // for a listener attaching later. Must be called on the UI thread.

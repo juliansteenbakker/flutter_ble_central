@@ -268,36 +268,50 @@ FlutterBleCentralPlugin::~FlutterBleCentralPlugin() {
 }
 
 winrt::fire_and_forget FlutterBleCentralPlugin::InitializeAsync() {
+  // Copied before the first wait: the plugin may be gone by the time the
+  // lookup comes back, so nothing is read off it until the flag says it is not.
   auto alive = alive_;
+  auto ui_thread = ui_thread_;
+  Radio found{ nullptr };
   try {
     auto bluetoothAdapter = co_await BluetoothAdapter::GetDefaultAsync();
     if (bluetoothAdapter) {
-      bluetoothRadio = co_await bluetoothAdapter.GetRadioAsync();
+      found = co_await bluetoothAdapter.GetRadioAsync();
     } else {
       // Adapter unreachable via default path (e.g. disabled in Device Manager).
       // Enumerate radios directly so we can distinguish disabled from unsupported.
       auto radios = co_await Radio::GetRadiosAsync();
       for (auto const& radio : radios) {
         if (radio.Kind() == RadioKind::Bluetooth) {
-          bluetoothRadio = radio;
+          found = radio;
           break;
         }
       }
     }
-    if (bluetoothRadio) {
-      radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBleCentralPlugin::OnRadioStateChanged });
-    }
   }
   catch (...) {
-    bluetoothRadio = nullptr;
+    found = nullptr;
+  }
+
+  co_await ui_thread;
+  if (!*alive) co_return;
+
+  bluetoothRadio = found;
+  if (bluetoothRadio) {
+    try {
+      radioStateChangedToken = bluetoothRadio.StateChanged(
+          [this, alive, ui_thread](Radio const&, IInspectable const&) {
+            if (!*alive) return;
+            OnRadioStateChanged(alive, ui_thread);
+          });
+    }
+    catch (...) {
+    }
   }
 
   // Until this has run there is no adapter to report on, so a listener that
   // attached in the meantime is still sitting on unknown.
-  auto state = GetCurrentState();
-  co_await ui_thread_;
-  if (!*alive) co_return;
-  PublishState(state);
+  PublishState(GetCurrentState());
 
   radio_looked_up_ = true;
   auto waiting = std::move(waiting_on_radio_);
@@ -470,7 +484,13 @@ void FlutterBleCentralPlugin::StartScan(
     if (!bluetoothLEWatcher) {
       bluetoothLEWatcher = BluetoothLEAdvertisementWatcher();
       bluetoothLEWatcher.ScanningMode(BluetoothLEScanningMode::Active);
-      bluetoothLEWatcherReceivedToken = bluetoothLEWatcher.Received({ this, &FlutterBleCentralPlugin::BluetoothLEWatcher_Received });
+      bluetoothLEWatcherReceivedToken = bluetoothLEWatcher.Received(
+          [this, alive = alive_, ui_thread = ui_thread_](
+              BluetoothLEAdvertisementWatcher const& sender,
+              BluetoothLEAdvertisementReceivedEventArgs const& args) {
+            if (!*alive) return;
+            BluetoothLEWatcher_Received(alive, ui_thread, sender, args);
+          });
       bluetoothLEWatcherStoppedToken = bluetoothLEWatcher.Stopped(
           [this, alive = alive_, ui_thread = ui_thread_](
               BluetoothLEAdvertisementWatcher const& sender,
@@ -695,9 +715,9 @@ winrt::fire_and_forget FlutterBleCentralPlugin::BluetoothLEWatcher_Stopped(
 }
 
 winrt::fire_and_forget FlutterBleCentralPlugin::BluetoothLEWatcher_Received(
+    std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread,
     BluetoothLEAdvertisementWatcher sender,
     BluetoothLEAdvertisementReceivedEventArgs args) {
-  auto alive = alive_;
   try {
     // Extract all data on the callback thread first
     auto manufacturer_data = parseManufacturerData(args.Advertisement());
@@ -720,7 +740,7 @@ winrt::fire_and_forget FlutterBleCentralPlugin::BluetoothLEWatcher_Received(
     }
 
     // Switch to UI thread before sending to Flutter
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!*alive) co_return;
     // Queued before stop() let go of this watcher; the scan it belongs to is
     // over, and its filter with it.
@@ -808,13 +828,12 @@ std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> FlutterBle
   return nullptr;
 }
 
-winrt::fire_and_forget FlutterBleCentralPlugin::OnRadioStateChanged(Radio sender, IInspectable args) {
-  auto alive = alive_;
+winrt::fire_and_forget FlutterBleCentralPlugin::OnRadioStateChanged(
+    std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread) {
   try {
-    auto state = GetCurrentState();
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!*alive) co_return;
-    PublishState(state);
+    PublishState(GetCurrentState());
   }
   catch (...) {
     // Ignore state change errors
@@ -863,7 +882,9 @@ void FlutterBleCentralPlugin::SendCurrentState() {
 winrt::fire_and_forget FlutterBleCentralPlugin::EnableBluetoothAsync(
     std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   auto alive = alive_;
-  if (!bluetoothRadio) {
+  auto ui_thread = ui_thread_;
+  auto radio = bluetoothRadio;
+  if (!radio) {
     result->Success(flutter::EncodableValue(false));
     co_return;
   }
@@ -873,13 +894,13 @@ winrt::fire_and_forget FlutterBleCentralPlugin::EnableBluetoothAsync(
     auto accessStatus = co_await Radio::RequestAccessAsync();
     if (!*alive) co_return;
     if (accessStatus == RadioAccessStatus::Allowed) {
-      auto setResult = co_await bluetoothRadio.SetStateAsync(RadioState::On);
+      auto setResult = co_await radio.SetStateAsync(RadioState::On);
       success = (setResult == RadioAccessStatus::Allowed);
     }
   } catch (...) {
     success = false;
   }
-  co_await ui_thread_;
+  co_await ui_thread;
   if (!*alive) co_return;
   result->Success(flutter::EncodableValue(success));
 }
