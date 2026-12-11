@@ -71,6 +71,9 @@ class GattConnectionManager(
     // Store active GATT connections by device address
     private val gattConnections = ConcurrentHashMap<String, BluetoothGatt>()
 
+    // Connections asked to disconnect whose callback has not come yet
+    private val disconnecting: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     // Store discovered services by device address
     private val discoveredServices = ConcurrentHashMap<String, List<BluetoothGattService>>()
 
@@ -159,7 +162,11 @@ class GattConnectionManager(
             val device = adapter.getRemoteDevice(address)
 
             if (gattConnections.containsKey(address)) {
-                return "Already connected to device"
+                if (address !in disconnecting) return "Already connected to device"
+                // The disconnect asked for is still on its way. Waiting for it
+                // would make a connect straight after it fail, so the old client
+                // is closed now and its late callback is ignored.
+                close(address, disconnect = false)
             }
 
             val gattCallback = createGattCallback(address)
@@ -201,6 +208,7 @@ class GattConnectionManager(
                 // fire and nothing waiting on the connection state would hear
                 // that it finished. The callback closes it and clears the rest.
                 gatt.disconnect()
+                disconnecting.add(address)
             } catch (e: Exception) {
                 Log.e(TAG, "Error disconnecting: ${e.message}")
                 // No callback is coming, so report it and clean up here.
@@ -251,6 +259,7 @@ class GattConnectionManager(
     private fun forget(address: String) {
         failOperations(address)
         gattConnections.remove(address)
+        disconnecting.remove(address)
         discoveredServices.remove(address)
         // Reads are failed with the operation queue.
         characteristicReadCallbacks.entries.removeIf { it.key.startsWith("$address:") }
@@ -617,6 +626,11 @@ class GattConnectionManager(
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 Log.d(TAG, "Connection state changed: $address, status=$status, newState=$newState")
+                if (gattConnections[address] !== gatt) {
+                    // A client already closed for a newer connection.
+                    gatt.close()
+                    return
+                }
 
                 when (newState) {
                     BluetoothProfile.STATE_CONNECTED -> {
