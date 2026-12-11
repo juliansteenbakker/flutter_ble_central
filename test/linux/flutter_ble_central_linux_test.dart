@@ -63,6 +63,10 @@ void main() {
       await late.close();
     });
 
+    expect(
+      await linux.events('ble_state_changed').first,
+      CentralState.unknown.index,
+    );
     expect(await linux.invokeMethod<bool>('isSupported'), isFalse);
     await late.run();
     expect(await linux.invokeMethod<bool>('isSupported'), isTrue);

@@ -13,6 +13,7 @@ const _characteristicInterface = 'org.bluez.GattCharacteristic1';
 const _descriptorInterface = 'org.bluez.GattDescriptor1';
 
 // Values of the Dart enums that cross the channel.
+const _stateUnknown = 0;
 const _stateUnsupported = 1;
 const _statePoweredOff = 3;
 const _stateIdle = 4;
@@ -57,11 +58,8 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
     final controller = _controller(name);
     if (name == 'ble_state_changed') {
       // A listener asks nothing, so it is told the state when it arrives.
-      controller.onListen ??= () => unawaited(
-            _tryAdapter().then(
-              (adapter) => _publish(name, _stateOf(adapter)),
-            ),
-          );
+      controller.onListen ??=
+          () => unawaited(_state().then((state) => _publish(name, state)));
     }
     return controller.stream;
   }
@@ -209,6 +207,16 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         code: 'unsupported',
         message: 'No Bluetooth adapter found',
       ));
+
+  Future<int> _state() async {
+    try {
+      await _client0();
+    } on Object {
+      // BlueZ may not be up yet, which says nothing about the adapter.
+      return _stateUnknown;
+    }
+    return _stateOf(await _tryAdapter());
+  }
 
   static int _stateOf(BlueZAdapter? adapter) => adapter == null
       ? _stateUnsupported
