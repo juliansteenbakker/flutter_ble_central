@@ -123,7 +123,12 @@ class FlutterBleCentralPlugin : public flutter::Plugin, public flutter::StreamHa
   winrt::event_token bluetoothLEWatcherReceivedToken;
   winrt::event_token bluetoothLEWatcherStoppedToken;
   winrt::fire_and_forget BluetoothLEWatcher_Received(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args);
-  winrt::fire_and_forget BluetoothLEWatcher_Stopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args);
+  // Runs off a WinRT event, which can arrive while the plugin is being
+  // destroyed, so it is handed the lifetime flag and the apartment.
+  winrt::fire_and_forget BluetoothLEWatcher_Stopped(
+      std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread,
+      BluetoothLEAdvertisementWatcher sender,
+      BluetoothLEAdvertisementWatcherStoppedEventArgs args);
 
   // What one peripheral has said so far.
   //
