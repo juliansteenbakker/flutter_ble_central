@@ -6,6 +6,19 @@
 //
 //     flutter run -d <device> -t lib/interop_harness.dart
 //
+// After the calls themselves it sends a burst of writes without response and
+// one long write, asks for indications, then disconnects and reconnects three
+// times and once more with no pause. Through the peripheral's control
+// characteristic it opens the run, asks for a report of what the peripheral
+// saw, asks it for a notification larger than the MTU and asks it to call
+// `start` again while connected. Last, it checks that a second listener on the
+// state stream and on the scan results is served too.
+//
+// With `--dart-define=HARNESS_MANUAL=true`, which the driver's `--manual`
+// passes, it then keeps a link to the peripheral up for good, reporting each
+// time it comes up or goes down, while the operator turns Bluetooth off and
+// on again on either device.
+//
 // The other half is `example/lib/interop_harness.dart` in
 // flutter_ble_peripheral, which has to be advertising before this starts.
 
@@ -20,6 +33,13 @@ import 'package:flutter_ble_central/flutter_ble_central.dart';
 /// to. Kept in step with `harnessServiceUuid` on the peripheral side.
 const harnessServiceUuid = 'bf27730d-860a-4e09-889c-2d8b6a9e0fe7';
 
+/// What the two halves speak, reported in `READY` by both.
+///
+/// Kept in step with `harnessProtocolVersion` on the peripheral side and in
+/// `tool/interop_test.dart`, which refuses to pair halves that disagree; bump
+/// all three on any change to the layout, the commands or the echo.
+const harnessProtocolVersion = 2;
+
 /// Whether to run the pairing calls that a platform actually serves.
 ///
 /// Off by default: pairing puts a system dialog in front of the person running
@@ -27,6 +47,9 @@ const harnessServiceUuid = 'bf27730d-860a-4e09-889c-2d8b6a9e0fe7';
 /// a run meant to be unattended. The calls a platform is expected to refuse are
 /// still checked, since refusing costs nothing.
 const runBondingCalls = bool.fromEnvironment('HARNESS_BONDING');
+
+/// Whether to keep a link up after the run, for the driver's `--manual` steps.
+const runManualSteps = bool.fromEnvironment('HARNESS_MANUAL');
 
 /// The third characteristic the peripheral harness serves, addressed here in
 /// the 16 bit form on purpose: the peripheral declares it short, reports it
@@ -42,6 +65,40 @@ const harnessReadOnlyUuidShort = 'ff02';
 /// [harnessReadOnlyUuidShort] as the peripheral reports it.
 const harnessReadOnlyUuid = '0000ff02-0000-1000-8000-00805f9b34fb';
 
+/// The peripheral's control characteristic, written with response.
+///
+/// Each write is one command: the first byte names it and the rest are its
+/// arguments, with numbers big endian. Kept in step with the peripheral side,
+/// which documents what each one does there.
+const harnessControlUuid = '0000ff03-0000-1000-8000-00805f9b34fb';
+
+/// `[0x01, version]`: opens a run on the peripheral.
+const commandHello = 0x01;
+
+/// `[0x02, writes (2 bytes)]`: has the peripheral report what it saw.
+const commandReport = 0x02;
+
+/// `[0x03, mtu (2 bytes)]`: has the peripheral notify more than the MTU allows.
+const commandOversizedNotify = 0x03;
+
+/// `[0x04]`: has the peripheral call `start` again with the same service.
+const commandRestart = 0x04;
+
+/// The longest write the peripheral echoes as it is. A longer one comes back
+/// as `[summaryMarker, length (2 bytes), sum (2 bytes)]`, where sum is the
+/// bytes added up, modulo 65536.
+const echoLimit = 20;
+
+/// The first byte of that summary.
+const summaryMarker = 0xfe;
+
+/// The descriptor a central writes to subscribe: `01 00` asks for
+/// notifications and `02 00` for indications.
+const clientConfigUuid = '00002902-0000-1000-8000-00805f9b34fb';
+
+/// How many writes without response the burst sends.
+const burstSize = 50;
+
 /// A service uuid nothing serves, for checking that a filtered scan leaves out
 /// what it was not asked for.
 const absentServiceUuid = '0000fffe-0000-1000-8000-00805f9b34fb';
@@ -55,6 +112,9 @@ const negativeScanWindow = Duration(seconds: 6);
 
 /// How long any single call is given before it counts as hung.
 const callTimeout = Duration(seconds: 20);
+
+/// How long a check made of several calls, such as a whole reconnect, is given.
+const linkTimeout = Duration(seconds: 90);
 
 void main() => runApp(const InteropHarnessApp());
 
@@ -173,6 +233,19 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   /// found it. Null on a peripheral that predates it.
   String? _comboUuid;
 
+  /// The MTU the link settled on, for the checks that have to exceed it.
+  var _mtu = 23;
+
+  /// Writes the peripheral should have seen by the time it reports, counting
+  /// only those that were accepted.
+  var _writesSent = 0;
+
+  /// Whether the peripheral took the hello, which every command relies on.
+  var _controlReady = false;
+
+  StreamSubscription<CentralState>? _stateSub;
+  CentralState? _centralState;
+
   @override
   void initState() {
     super.initState();
@@ -182,6 +255,7 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   @override
   void dispose() {
     unawaited(_valueSub?.cancel());
+    unawaited(_stateSub?.cancel());
     unawaited(_notified.close());
     super.dispose();
   }
@@ -198,10 +272,14 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   ///
   /// A call the platform refuses by name passes when the refusal is exactly the
   /// documented one, and a call it serves passes when it answers.
-  Future<void> _check(String name, Future<String> Function() body) async {
+  Future<void> _check(
+    String name,
+    Future<String> Function() body, {
+    Duration timeout = callTimeout,
+  }) async {
     final expectedUnsupported = unsupportedHere.contains(name);
     try {
-      final detail = await body().timeout(callTimeout);
+      final detail = await body().timeout(timeout);
       _report(
         name,
         expectedUnsupported ? Outcome.fail : Outcome.pass,
@@ -210,7 +288,7 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
             : detail,
       );
     } on TimeoutException {
-      _report(name, Outcome.fail, 'timed out after ${callTimeout.inSeconds}s');
+      _report(name, Outcome.fail, 'timed out after ${timeout.inSeconds}s');
     } on PlatformException catch (error) {
       if (expectedUnsupported && error.code == 'unsupported') {
         _report(name, Outcome.pass, 'unsupported, as documented');
@@ -241,7 +319,13 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   }
 
   Future<void> _run() async {
-    emit('READY', [platformName]);
+    emit('READY', [platformName, '$harnessProtocolVersion']);
+    // Listening from the start, so the late listener checked at the end really
+    // is the second one, and so `--manual` can see the radio go.
+    _stateSub = _ble.onCentralStateChanged.listen((state) {
+      _centralState = state;
+      emit('EVENT', ['centralState', state.name]);
+    });
     try {
       if (!await _setUp()) return;
       final address = await _findPeripheral();
@@ -250,11 +334,19 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
 
       if (!await _connect(address)) return;
       if (!await _discover(address)) return;
+      await _hello(address);
 
       await _linkChecks(address);
       await _dataChecks(address);
       await _matrixChecks(address);
+      await _burstChecks(address);
+      await _longWriteChecks(address);
+      await _indicationChecks(address);
+      await _oversizedNotifyChecks(address);
       await _tearDown(address);
+      await _reconnectChecks(address);
+      await _restartChecks();
+      await _listenerChecks();
     } on Object catch (error) {
       emit('FATAL', ['$error']);
     } finally {
@@ -262,6 +354,7 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       final failed = _results.where((r) => r.outcome == Outcome.fail).length;
       final skipped = _results.where((r) => r.outcome == Outcome.skip).length;
       emit('DONE', ['$passed', '$failed', '$skipped']);
+      if (runManualSteps) unawaited(_watchLink());
     }
   }
 
@@ -543,6 +636,7 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
     await _check('requestMtu', () async {
       final mtu = await _ble.requestMtu(address: address, mtu: 185);
       if (mtu < 23) throw StateError('$mtu is below the 23 byte minimum');
+      _mtu = mtu;
       return '$mtu';
     });
 
@@ -676,7 +770,6 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
     // The only descriptor a notifying characteristic is sure to have is the
     // client configuration one, and the platforms disagree about reading and
     // writing it by hand, so both are recorded rather than asserted.
-    const clientConfigUuid = '00002902-0000-1000-8000-00805f9b34fb';
     await _observe('readDescriptor', () async {
       final value = await _ble.readDescriptor(
         address: address,
@@ -723,6 +816,7 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       value: value,
       withoutResponse: withoutResponse,
     );
+    _writesSent++;
     final received = await echo.timeout(callTimeout);
     if (!_sameBytes(received, value)) {
       throw StateError('echoed ${_hex(received)} for ${_hex(value)}');
@@ -806,6 +900,20 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       return 'unsubscribed';
     });
 
+    // Asked for while still connected, once the unsubscribe it reports on has
+    // had a moment to reach the peripheral.
+    if (_controlReady) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+      await _check('control.report', () async {
+        await _control(address, [
+          commandReport,
+          _writesSent >> 8,
+          _writesSent & 0xff,
+        ]);
+        return '$_writesSent writes made';
+      });
+    }
+
     final disconnected = _ble.onConnectionStateChanged
         .where(
           (event) =>
@@ -828,6 +936,529 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       return state.name;
     });
   }
+
+  /// Opens the run on the peripheral through its control characteristic,
+  /// which every command after this relies on.
+  Future<void> _hello(String address) async {
+    await _check('control.hello', () async {
+      await _control(address, [commandHello, harnessProtocolVersion]);
+      return 'protocol $harnessProtocolVersion';
+    });
+    _controlReady = _results.last.outcome == Outcome.pass;
+  }
+
+  Future<void> _control(String address, List<int> command) =>
+      _ble.writeCharacteristic(
+        address: address,
+        serviceUuid: harnessServiceUuid,
+        characteristicUuid: harnessControlUuid,
+        value: Uint8List.fromList(command),
+      );
+
+  /// Writes without response sent back to back, the way a stream of sensor
+  /// or MIDI data goes out, have to arrive whole and in the order they left.
+  Future<void> _burstChecks(String address) async {
+    const marker = 0xb5;
+    final tx = _txUuid.toLowerCase();
+
+    await _check('burst.withoutResponse', () async {
+      final echoes = <int>[];
+      final all = Completer<void>();
+      final subscription = _notified.stream
+          .where(
+            (e) =>
+                e.characteristicUuid.toLowerCase() == tx &&
+                e.value.length == 2 &&
+                e.value.first == marker,
+          )
+          .listen((e) {
+            echoes.add(e.value[1]);
+            if (echoes.length == burstSize && !all.isCompleted) all.complete();
+          });
+
+      try {
+        // Not awaited one by one: queueing them is the platform's job.
+        final writes = [
+          for (var i = 0; i < burstSize; i++)
+            _ble
+                .writeCharacteristic(
+                  address: address,
+                  serviceUuid: harnessServiceUuid,
+                  characteristicUuid: _rxUuid,
+                  value: Uint8List.fromList([marker, i]),
+                  withoutResponse: true,
+                )
+                .then((_) => true, onError: (Object _) => false),
+        ];
+        final accepted = (await Future.wait(writes)).where((ok) => ok).length;
+        _writesSent += accepted;
+        if (accepted < burstSize) {
+          throw StateError(
+            '${burstSize - accepted} of $burstSize writes threw',
+          );
+        }
+        await all.future.timeout(const Duration(seconds: 12), onTimeout: () {});
+      } finally {
+        await subscription.cancel();
+      }
+
+      if (echoes.length < burstSize) {
+        final missing = [
+          for (var i = 0; i < burstSize; i++)
+            if (!echoes.contains(i)) i + 1,
+        ];
+        throw StateError(
+          '${echoes.length} of $burstSize echoes arrived, missing '
+          '${missing.take(8).join(', ')}${missing.length > 8 ? '...' : ''}',
+        );
+      }
+      for (var i = 0; i < burstSize; i++) {
+        if (echoes[i] != i) {
+          throw StateError(
+            'out of order: echo ${i + 1} was write ${echoes[i] + 1}',
+          );
+        }
+      }
+      return '$burstSize of $burstSize echoes, in order';
+    }, timeout: linkTimeout);
+  }
+
+  /// A write with response longer than one packet carries, which the platform
+  /// splits into prepared writes, has to reach the peripheral as one value.
+  ///
+  /// Too long to echo, so the peripheral answers with its length and sum.
+  Future<void> _longWriteChecks(String address) async {
+    const length = 512;
+    if (_mtu - 3 >= length) {
+      _report(
+        'longWrite',
+        Outcome.skip,
+        'an MTU of $_mtu carries $length bytes in one packet',
+      );
+      return;
+    }
+
+    final tx = _txUuid.toLowerCase();
+    await _check('longWrite', () async {
+      final value = Uint8List.fromList([
+        for (var i = 0; i < length; i++) i & 0xff,
+      ]);
+      final sum = value.fold<int>(0, (total, byte) => total + byte) & 0xffff;
+      final summary = _notified.stream
+          .firstWhere(
+            (e) =>
+                e.characteristicUuid.toLowerCase() == tx &&
+                e.value.isNotEmpty &&
+                e.value.first == summaryMarker,
+          )
+          .then((e) => e.value);
+
+      await _ble.writeCharacteristic(
+        address: address,
+        serviceUuid: harnessServiceUuid,
+        characteristicUuid: _rxUuid,
+        value: value,
+      );
+      _writesSent++;
+
+      final got = await summary.timeout(const Duration(seconds: 12));
+      if (got.length != 5) {
+        throw StateError('expected a 5 byte summary, got ${_hex(got)}');
+      }
+      final gotLength = got[1] << 8 | got[2];
+      final gotSum = got[3] << 8 | got[4];
+      if (gotLength != length) {
+        throw StateError(
+          'the peripheral received $gotLength of $length bytes in one write',
+        );
+      }
+      if (gotSum != sum) {
+        throw StateError(
+          'all $length bytes arrived but sum to $gotSum, not '
+          '$sum',
+        );
+      }
+      return '$length bytes over an MTU of $_mtu';
+    }, timeout: linkTimeout);
+
+    // A peripheral that got the value in pieces answers each one, and those
+    // answers belong here rather than in the next check.
+    await Future<void>.delayed(const Duration(seconds: 2));
+  }
+
+  /// Indications on the combined characteristic, which offers both kinds.
+  ///
+  /// Subscribing picks notifications whenever a characteristic offers both, so
+  /// indications are asked for by writing the client configuration descriptor
+  /// by hand. Core Bluetooth refuses that write, which is only recorded.
+  Future<void> _indicationChecks(String address) async {
+    final comboUuid = _comboUuid;
+    if (comboUuid == null) {
+      _report(
+        'indicate.roundTrip',
+        Outcome.skip,
+        'the peripheral does not serve $harnessComboUuid',
+      );
+      return;
+    }
+
+    var asked = false;
+    await _observe('indicate.subscribe', () async {
+      await _ble.writeDescriptor(
+        address: address,
+        serviceUuid: harnessServiceUuid,
+        characteristicUuid: harnessComboUuidShort,
+        descriptorUuid: clientConfigUuid,
+        value: Uint8List.fromList([0x02, 0x00]),
+      );
+      asked = true;
+      return 'asked for indications';
+    });
+
+    await _check('indicate.roundTrip', () async {
+      final detail = await _roundTrip(
+        address,
+        harnessComboUuidShort,
+        Uint8List.fromList([0x44, 0x55]),
+        withoutResponse: false,
+        expectOn: comboUuid,
+      );
+      return asked
+          ? '$detail, after asking for indications'
+          : '$detail, by whichever kind this central subscribed with';
+    });
+  }
+
+  /// Asks the peripheral to notify more than the MTU carries.
+  ///
+  /// The peripheral's `sendData` is expected to refuse, which it reports as a
+  /// check of its own; what reaches this side, if anything, is only recorded.
+  Future<void> _oversizedNotifyChecks(String address) async {
+    if (!_controlReady) {
+      _report('control.oversizedNotify', Outcome.skip, 'no control channel');
+      return;
+    }
+
+    final tx = _txUuid.toLowerCase();
+    final arrived = <int>[];
+    final subscription = _notified.stream
+        .where((e) => e.characteristicUuid.toLowerCase() == tx)
+        .listen((e) => arrived.add(e.value.length));
+    try {
+      await _check('control.oversizedNotify', () async {
+        await _control(address, [
+          commandOversizedNotify,
+          _mtu >> 8,
+          _mtu & 0xff,
+        ]);
+        return 'asked for more than an MTU of $_mtu carries';
+      });
+      await Future<void>.delayed(const Duration(seconds: 3));
+    } finally {
+      await subscription.cancel();
+    }
+    _report(
+      'oversizedNotify.received',
+      Outcome.info,
+      arrived.isEmpty
+          ? 'nothing arrived'
+          : 'notifications of ${arrived.join(', ')} bytes arrived',
+    );
+  }
+
+  /// Connecting again after a disconnect, three times over, then once more
+  /// with no pause between the two, which is where a handle left over from
+  /// the last link gets in the way. Leaves the link up.
+  Future<void> _reconnectChecks(String address) async {
+    for (var cycle = 1; cycle <= 3; cycle++) {
+      await _check('reconnect.$cycle', () async {
+        final detail = await _openLink(address);
+        await _closeLink(address);
+        return detail;
+      }, timeout: linkTimeout);
+    }
+
+    await _check('reconnect.immediate', () async {
+      await _openLink(address);
+      await _step('disconnect', () => _ble.disconnect(address));
+      return await _openLink(address);
+    }, timeout: linkTimeout);
+  }
+
+  /// The peripheral calling `start` again with the same service while this
+  /// central is connected.
+  ///
+  /// Whether the link survives that is the platform's business, so it is only
+  /// recorded. What is asserted is that the service can be used again
+  /// afterwards: on the same link when it survived, and on a new one either
+  /// way, found by scanning since a new advertisement may bring a new address.
+  Future<void> _restartChecks() async {
+    final address = _address;
+    if (address == null || !_controlReady) {
+      _report('control.restart', Outcome.skip, 'no control channel');
+      return;
+    }
+
+    final dropped = _ble.onConnectionStateChanged
+        .where(
+          (event) =>
+              event.address == address &&
+              event.state == GattConnectionState.disconnected,
+        )
+        .first
+        .then((_) => true);
+
+    await _check('control.restart', () async {
+      await _control(address, [commandRestart]);
+      return 'asked the peripheral to start again';
+    });
+
+    final wentDown = await dropped.timeout(
+      const Duration(seconds: 10),
+      onTimeout: () => false,
+    );
+    _report(
+      'restart.link',
+      Outcome.info,
+      wentDown ? 'the link dropped' : 'the link survived',
+    );
+
+    if (!wentDown) {
+      await _check(
+        'restart.sameLink',
+        () => _relink(address),
+        timeout: linkTimeout,
+      );
+      await _closeLinkQuietly(address);
+    }
+
+    var current = address;
+    await _check('restart.reconnect', () async {
+      current = await _step('scan', _scanFor);
+      _address = current;
+      final detail = await _openLink(current);
+      return current == address ? detail : '$detail, at $current';
+    }, timeout: linkTimeout);
+    await _closeLinkQuietly(current);
+  }
+
+  /// A second listener on a stream another is already following, which an
+  /// app ends up with as soon as two screens care about Bluetooth.
+  Future<void> _listenerChecks() async {
+    await _check('listeners.lateState', () async {
+      try {
+        final state = await _ble.onCentralStateChanged.first.timeout(
+          const Duration(seconds: 3),
+        );
+        return state.name;
+      } on TimeoutException {
+        throw StateError(
+          'got nothing in 3s, while the first listener last saw '
+          '${_centralState?.name ?? 'nothing'}',
+        );
+      }
+    });
+
+    await _check('listeners.scanResults', () async {
+      var typed = 0;
+      var raw = 0;
+      final both = Completer<void>();
+      void settle() {
+        if (typed > 0 && raw > 0 && !both.isCompleted) both.complete();
+      }
+
+      final typedSub = _ble.onScanResult.listen((result) {
+        if (_servesHarness(result)) typed++;
+        settle();
+      });
+      final rawSub = _ble.onRawScanResult.listen((_) {
+        raw++;
+        settle();
+      });
+      try {
+        await _ble.start(serviceUuids: [harnessServiceUuid]);
+        await both.future.timeout(
+          const Duration(seconds: 10),
+          onTimeout: () {},
+        );
+      } finally {
+        await typedSub.cancel();
+        await rawSub.cancel();
+        await _stopQuietly();
+      }
+      final counts = 'onScanResult got $typed, onRawScanResult got $raw';
+      if (typed == 0 || raw == 0) throw StateError(counts);
+      return counts;
+    });
+  }
+
+  /// Keeps a link to the peripheral up for the driver's `--manual` steps, and
+  /// reports each time it comes up or goes down. The driver decides what those
+  /// reports mean; this only brings the link back whenever it can.
+  Future<void> _watchLink() async {
+    while (mounted) {
+      try {
+        final address = await _scanFor();
+        _address = address;
+        await _openLink(address);
+        emit('EVENT', ['link', 'up', address]);
+
+        final disconnected = _ble.onConnectionStateChanged
+            .where(
+              (event) =>
+                  event.address == address &&
+                  event.state == GattConnectionState.disconnected,
+            )
+            .first
+            .then((_) => true);
+        final poweredOff = _ble.onCentralStateChanged
+            .where((state) => state == CentralState.poweredOff)
+            .first
+            .then((_) => false);
+
+        // The radio going is not a disconnect, so one reported a moment
+        // after it still counts as the plugin noticing.
+        var noticed = await Future.any([disconnected, poweredOff]);
+        if (!noticed) {
+          noticed = await disconnected.timeout(
+            const Duration(seconds: 5),
+            onTimeout: () => false,
+          );
+        }
+        emit('EVENT', [
+          'link',
+          'down',
+          if (noticed) 'disconnected' else 'poweredOff',
+        ]);
+      } on Object catch (error) {
+        emit('EVENT', ['link', 'retrying', _describe(error)]);
+        await Future<void>.delayed(const Duration(seconds: 3));
+      }
+    }
+  }
+
+  /// Connects, finds the harness service, subscribes to TX and makes one round
+  /// trip: everything a link has to do again after it was dropped.
+  Future<String> _openLink(String address) async {
+    final connected = _ble.onConnectionStateChanged
+        .where(
+          (event) =>
+              event.address == address &&
+              event.state == GattConnectionState.connected,
+        )
+        .first;
+    await _step('connect', () async {
+      await _ble.connect(address: address);
+      await connected.timeout(callTimeout);
+    });
+    return await _relink(address);
+  }
+
+  /// Everything after the connect: discovery, subscribing and a round trip.
+  Future<String> _relink(String address) async {
+    final services = await _step(
+      'discover',
+      () => _ble.discoverServices(address),
+    );
+    if (!services.any((s) => s.uuid.toLowerCase() == harnessServiceUuid)) {
+      throw StateError('discover: the harness service is missing');
+    }
+    await _step(
+      'subscribe',
+      () => _ble.setCharacteristicNotification(
+        address: address,
+        serviceUuid: harnessServiceUuid,
+        characteristicUuid: _txUuid,
+        enable: true,
+      ),
+    );
+    await _step(
+      'echo',
+      () => _roundTrip(
+        address,
+        _rxUuid,
+        Uint8List.fromList([0x5a]),
+        withoutResponse: false,
+      ),
+    );
+    return 'connected, discovered, subscribed and echoed';
+  }
+
+  Future<void> _closeLink(String address) async {
+    final disconnected = _ble.onConnectionStateChanged
+        .where(
+          (event) =>
+              event.address == address &&
+              event.state == GattConnectionState.disconnected,
+        )
+        .first;
+    await _step('disconnect', () async {
+      await _ble.disconnect(address);
+      await disconnected.timeout(callTimeout);
+    });
+  }
+
+  /// Closes a link between checks, where a failure to has nothing to add to
+  /// the check that comes next.
+  Future<void> _closeLinkQuietly(String address) async {
+    try {
+      await _closeLink(address);
+    } on Object {
+      // Already gone, or going.
+    }
+  }
+
+  Future<void> _stopQuietly() async {
+    try {
+      await _ble.stop();
+    } on Object {
+      // Not scanning, or the radio is off.
+    }
+  }
+
+  /// Scans until a peripheral serving the harness service turns up, and
+  /// answers its address.
+  Future<String> _scanFor() async {
+    final found = Completer<String>();
+    final subscription = _ble.onScanResult.listen((result) {
+      final address = result.device?.address;
+      if (address != null && _servesHarness(result) && !found.isCompleted) {
+        found.complete(address);
+      }
+    });
+    try {
+      await _ble.start(serviceUuids: [harnessServiceUuid]);
+      return await found.future.timeout(
+        scanTimeout,
+        onTimeout: () =>
+            throw StateError('not seen within ${scanTimeout.inSeconds}s'),
+      );
+    } finally {
+      await subscription.cancel();
+      await _stopQuietly();
+    }
+  }
+
+  static bool _servesHarness(ScanResult result) =>
+      (result.scanRecord?.serviceUuids ?? const <String?>[]).any(
+        (uuid) => uuid?.toLowerCase() == harnessServiceUuid,
+      );
+
+  /// Runs one step of a longer check, so its failure says which step it was.
+  static Future<T> _step<T>(String step, Future<T> Function() body) async {
+    try {
+      return await body();
+    } on Object catch (error) {
+      throw StateError('$step: ${_describe(error)}');
+    }
+  }
+
+  static String _describe(Object error) => switch (error) {
+    PlatformException(:final code, :final message) => '$code: $message',
+    StateError(:final message) => message,
+    TimeoutException() => 'timed out',
+    _ => '$error',
+  };
 
   static bool _sameBytes(Uint8List a, Uint8List b) {
     if (a.length != b.length) return false;

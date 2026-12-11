@@ -10,14 +10,24 @@
 // pick the central — then launches
 // `flutter_ble_peripheral/example/lib/interop_harness.dart` on the first and
 // `example/lib/interop_harness.dart` on the second, and reads the `HARNESS|`
-// lines both print.
+// lines both print. Both halves name their protocol version in `READY`, and a
+// pair that disagrees with this tool is refused before any check runs, since
+// the two are checked out from different repositories.
 //
-// The peripheral serves three characteristics: the Nordic UART pair and one
-// that is readable, writable and notifying at once, declared with a 16 bit
-// uuid. Between them the run covers a filtered scan and what a filter leaves
-// out, discovery of a layout larger than a pair, a short uuid resolving to the
-// same characteristic as its long form, and an echo coming back on the
+// The peripheral serves five characteristics: the Nordic UART pair, one that
+// is readable, writable and notifying at once, declared with a 16 bit uuid,
+// one that only reads, and a control characteristic the central writes
+// commands to. Between them the run covers a filtered scan and what a filter
+// leaves out, discovery of a layout larger than a pair, a short uuid resolving
+// to the same characteristic as its long form, and an echo coming back on the
 // characteristic it was written to rather than on whichever one notifies.
+//
+// After those come a burst of writes without response that has to come back
+// whole and in order, a write longer than the MTU, indications, a notification
+// larger than the MTU that the peripheral is expected to refuse, three
+// reconnects and an immediate one, the peripheral calling `start` again while
+// connected, and a second listener on the state and scan streams. Checks made
+// on the peripheral's side are listed with the central's, labelled by side.
 //
 // What it cannot cover, since a scripted run cannot background or kill an app
 // and go on talking to it: background scanning and advertising, the state
@@ -32,17 +42,52 @@
 //   --bonding           Also run the pairing calls on platforms that serve
 //                       them. Off by default: pairing needs someone to answer
 //                       a system dialog and leaves a bond behind.
+//   --repeat <n>        Run the central half n times against the same
+//                       peripheral, which is what shakes out a flaky check.
+//   --manual            After the last run, ask whoever is at the devices to
+//                       turn Bluetooth off and on, first on the peripheral and
+//                       then on the central, and check both notice and recover.
+//                       Each prompt gives up after three minutes; answer s to
+//                       skip it.
 //   --keep-running      Leave both apps running when the checks finish.
+//   --help              Print this.
 //
-// Everything both apps print is kept under .dart_tool/interop_test/, since a
-// failure is usually explained by a native log line rather than by the check
-// that failed.
+// The exit code is 0 only when every run finished with nothing failed, and 2
+// when the halves were never paired. Everything both apps print is kept under
+// .dart_tool/interop_test/, since a failure is usually explained by a native
+// log line rather than by the check that failed.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+/// What the two harness halves speak. Kept in step with
+/// `harnessProtocolVersion` in both harness files.
+const harnessProtocolVersion = 2;
+
+/// How long a `--manual` prompt waits for Enter before counting as skipped.
+const promptTimeout = Duration(minutes: 3);
+
+const _usage = '''
+Runs the BLE interop harness on two attached devices.
+
+  dart run tool/interop_test.dart [options]
+
+  --peripheral <id>          Device to run the peripheral half on.
+  --central <id>             Device to run the central half on.
+  --peripheral-path <path>   flutter_ble_peripheral checkout
+                             (default ../flutter_ble_peripheral).
+  --bonding                  Also run the pairing calls.
+  --repeat <n>               Run the central half n times (default 1).
+  --manual                   Finish with prompted Bluetooth off and on steps.
+  --keep-running             Leave both apps running afterwards.
+  --help                     Print this.''';
+
 Future<void> main(List<String> arguments) async {
+  if (arguments.contains('--help') || arguments.contains('-h')) {
+    stdout.writeln(_usage);
+    return;
+  }
   final options = _Options.parse(arguments);
 
   final centralExample = Directory('example');
@@ -94,6 +139,8 @@ Future<void> main(List<String> arguments) async {
     centralDevice: centralDevice,
     bonding: options.bonding,
     keepRunning: options.keepRunning,
+    manual: options.manual,
+    repeat: options.repeat,
   );
 
   exitCode = await runner.go();
@@ -107,6 +154,8 @@ class _Options {
     required this.centralId,
     required this.bonding,
     required this.keepRunning,
+    required this.manual,
+    required this.repeat,
   });
 
   factory _Options.parse(List<String> arguments) {
@@ -116,12 +165,20 @@ class _Options {
       return arguments[index + 1];
     }
 
+    final repeatArgument = valueOf('repeat');
+    final repeat = repeatArgument == null ? 1 : int.tryParse(repeatArgument);
+    if (repeat == null || repeat < 1) {
+      _fail('--repeat takes a whole number of runs, 1 or more.');
+    }
+
     return _Options(
       peripheralPath: valueOf('peripheral-path') ?? '../flutter_ble_peripheral',
       peripheralId: valueOf('peripheral'),
       centralId: valueOf('central'),
       bonding: arguments.contains('--bonding'),
       keepRunning: arguments.contains('--keep-running'),
+      manual: arguments.contains('--manual'),
+      repeat: repeat,
     );
   }
 
@@ -130,6 +187,8 @@ class _Options {
   final String? centralId;
   final bool bonding;
   final bool keepRunning;
+  final bool manual;
+  final int repeat;
 }
 
 /// `flutter` is a batch file on Windows, which cannot be spawned by name.
@@ -201,14 +260,27 @@ Never _fail(String message) {
   exit(2);
 }
 
-/// One check the central reported.
+/// One check either half, or a `--manual` step, reported.
 class _Check {
-  _Check(this.name, this.outcome, this.detail);
+  _Check(this.side, this.name, this.outcome, this.detail, this.run);
 
+  final String side;
   final String name;
   final String outcome;
   final String detail;
+  final int run;
 }
+
+/// One `EVENT` line, kept so the `--manual` steps can look back for it.
+class _Event {
+  _Event(this.side, this.fields);
+
+  final String side;
+  final List<String> fields;
+}
+
+/// How one launch of the central half ended.
+enum _CentralEnd { done, timedOut, exited, mismatch }
 
 /// Launches both halves, follows what they report, and prints the outcome.
 class _Run {
@@ -219,6 +291,8 @@ class _Run {
     required this.centralDevice,
     required this.bonding,
     required this.keepRunning,
+    required this.manual,
+    required this.repeat,
   });
 
   final String peripheralDirectory;
@@ -227,9 +301,24 @@ class _Run {
   final _Device centralDevice;
   final bool bonding;
   final bool keepRunning;
+  final bool manual;
+  final int repeat;
 
   final _checks = <_Check>[];
   final _peripheralEvents = <String>[];
+  final _events = <_Event>[];
+  final _unfinished = <int>[];
+
+  /// The run the checks arriving now belong to.
+  var _runIndex = 1;
+
+  /// The platform names each half reports in `READY`, which read better than
+  /// Flutter's target platforms in the summary.
+  String? _peripheralPlatform;
+  String? _centralPlatform;
+
+  /// Why the halves were refused, when they were.
+  String? _mismatch;
 
   /// Where the raw output of each half is kept, for the failures whose
   /// explanation is a native log line rather than the check itself.
@@ -257,31 +346,44 @@ class _Run {
         const Duration(minutes: 5),
         onTimeout: () => false,
       );
+      if (_mismatch != null) {
+        stderr.writeln(_mismatch);
+        return 2;
+      }
       if (!ready) {
         stderr.writeln('The peripheral never came up.');
         return 1;
       }
       stdout.writeln('Peripheral is advertising.\n');
 
-      final done = Completer<bool>();
-      _central = await _launch(
-        directory: centralDirectory,
-        device: centralDevice,
-        label: 'central',
-        extraArguments:
-            bonding ? const ['--dart-define=HARNESS_BONDING=true'] : const [],
-        onLine: (kind, fields) => _onCentralLine(kind, fields, done),
-      );
+      for (var run = 1; run <= repeat; run++) {
+        _runIndex = run;
+        final last = run == repeat;
+        if (repeat > 1) stdout.writeln('Run $run of $repeat');
 
-      stdout.writeln('Running the checks on ${centralDevice.name}...\n');
-      final finished = await done.future.timeout(
-        const Duration(minutes: 10),
-        onTimeout: () => false,
-      );
+        final runStart = _events.length;
+        final end = await _runCentral(
+          label: repeat > 1 ? 'central-$run' : 'central',
+          manualSteps: manual && last,
+        );
+        if (end == _CentralEnd.mismatch) {
+          stderr.writeln(_mismatch);
+          return 2;
+        }
+        if (end != _CentralEnd.done) _unfinished.add(run);
+        if (end == _CentralEnd.done && manual && last) {
+          await _manualSteps(runStart);
+        }
+        if (!last) {
+          await _stop(_central);
+          _central = null;
+          stdout.writeln();
+        }
+      }
 
-      _summarise(finished: finished);
+      _summarise();
       final failed = _checks.where((c) => c.outcome == 'FAIL').length;
-      return finished && failed == 0 ? 0 : 1;
+      return _unfinished.isEmpty && failed == 0 ? 0 : 1;
     } finally {
       if (!keepRunning) {
         await _stop(_central);
@@ -295,6 +397,36 @@ class _Run {
       }
       stdout.writeln('Full output of both halves: ${_logDirectory.path}/');
     }
+  }
+
+  /// Launches the central half once and waits for it to finish its checks.
+  Future<_CentralEnd> _runCentral({
+    required String label,
+    required bool manualSteps,
+  }) async {
+    final done = Completer<_CentralEnd>();
+    final central = _central = await _launch(
+      directory: centralDirectory,
+      device: centralDevice,
+      label: label,
+      extraArguments: [
+        if (bonding) '--dart-define=HARNESS_BONDING=true',
+        if (manualSteps) '--dart-define=HARNESS_MANUAL=true',
+      ],
+      onLine: (kind, fields) => _onCentralLine(kind, fields, done),
+    );
+    // A build that fails ends the process long before any timeout would.
+    unawaited(
+      central.exitCode.then((_) {
+        if (!done.isCompleted) done.complete(_CentralEnd.exited);
+      }),
+    );
+
+    stdout.writeln('Running the checks on ${centralDevice.name}...\n');
+    return await done.future.timeout(
+      const Duration(minutes: 15),
+      onTimeout: () => _CentralEnd.timedOut,
+    );
   }
 
   /// Starts one half and feeds every `HARNESS|` line it prints to [onLine].
@@ -341,6 +473,17 @@ class _Run {
     return process;
   }
 
+  /// The version a `READY` line names in [field], or 1 for a harness from
+  /// before the halves named one.
+  static int _versionIn(List<String> fields, int field) =>
+      fields.length > field ? int.tryParse(fields[field]) ?? 0 : 1;
+
+  String _mismatchMessage(String half, int version) =>
+      'The $half harness speaks protocol $version and this tool speaks '
+      '$harnessProtocolVersion. Check out flutter_ble_central and '
+      'flutter_ble_peripheral at matching revisions (both on develop, or both '
+      'at the release being tested) and run again.';
+
   void _onPeripheralLine(
     String kind,
     List<String> fields,
@@ -348,6 +491,13 @@ class _Run {
   ) {
     switch (kind) {
       case 'READY':
+        _peripheralPlatform = fields.firstOrNull;
+        final version = _versionIn(fields, 2);
+        if (version != harnessProtocolVersion) {
+          _mismatch = _mismatchMessage('peripheral', version);
+          if (!ready.isCompleted) ready.complete(false);
+          return;
+        }
         if (!ready.isCompleted) ready.complete(true);
       case 'LAYOUT':
         // What the peripheral says it serves, printed before the run so a
@@ -359,28 +509,52 @@ class _Run {
         if (!ready.isCompleted) ready.complete(false);
       case 'WAITING':
         _waitOnce('peripheral', fields.join(' '));
+      case 'CHECK':
+        _addCheck('peripheral', fields);
       case 'EVENT':
         _peripheralEvents.add(fields.join(' '));
+        _events.add(_Event('peripheral', fields));
     }
   }
 
-  void _onCentralLine(String kind, List<String> fields, Completer<bool> done) {
+  void _onCentralLine(
+    String kind,
+    List<String> fields,
+    Completer<_CentralEnd> done,
+  ) {
     switch (kind) {
+      case 'READY':
+        _centralPlatform = fields.firstOrNull;
+        final version = _versionIn(fields, 1);
+        if (version != harnessProtocolVersion && !done.isCompleted) {
+          _mismatch = _mismatchMessage('central', version);
+          done.complete(_CentralEnd.mismatch);
+        }
       case 'CHECK':
-        if (fields.length < 3) return;
-        final check = _Check(fields[0], fields[1], fields.sublist(2).join('|'));
-        _checks.add(check);
-        final mark = _mark(check.outcome);
-        stdout.writeln(
-          '  $mark ${check.name.padRight(38)} ${check.detail}',
-        );
+        _addCheck('central', fields);
       case 'WAITING':
         _waitOnce('central', fields.join(' '));
       case 'FATAL':
         stderr.writeln('Central: ${fields.join(' ')}');
+      case 'EVENT':
+        _events.add(_Event('central', fields));
       case 'DONE':
-        if (!done.isCompleted) done.complete(true);
+        if (!done.isCompleted) done.complete(_CentralEnd.done);
     }
+  }
+
+  void _addCheck(String side, List<String> fields) {
+    if (fields.length < 3) return;
+    final detail = fields.sublist(2).join('|');
+    _record(_Check(side, fields[0], fields[1], detail, _runIndex));
+  }
+
+  void _record(_Check check) {
+    _checks.add(check);
+    stdout.writeln(
+      '  ${_mark(check.outcome)} ${check.side.padRight(10)} '
+      '${check.name.padRight(38)} ${check.detail}',
+    );
   }
 
   /// Says once, per half, that it is waiting on someone at the device.
@@ -398,39 +572,289 @@ class _Run {
         _ => 'i',
       };
 
-  void _summarise({required bool finished}) {
-    final passed = _checks.where((c) => c.outcome == 'PASS').length;
-    final failed = _checks.where((c) => c.outcome == 'FAIL').toList();
-    final skipped = _checks.where((c) => c.outcome == 'SKIP').length;
-    final noted = _checks.where((c) => c.outcome == 'INFO').length;
+  /// Lines typed at this terminal, read only once `--manual` needs them.
+  late final Stream<String> _typed = stdin
+      .transform(utf8.decoder)
+      .transform(const LineSplitter())
+      .asBroadcastStream();
 
-    stdout
-      ..writeln()
-      ..writeln('${peripheralDevice.platform} peripheral  ->  '
-          '${centralDevice.platform} central')
-      ..writeln('$passed passed, ${failed.length} failed, '
-          '$skipped skipped, $noted noted');
+  /// Shows [instruction] and waits for Enter. Answers false when the operator
+  /// skipped it with s, or never answered.
+  Future<bool> _ask(String instruction) async {
+    stdout.write('\n  $instruction, then press Enter (s to skip): ');
+    try {
+      final answer = await _typed.first.timeout(promptTimeout);
+      return answer.trim().toLowerCase() != 's';
+    } on Object {
+      stdout.writeln('\n  No answer; skipping.');
+      return false;
+    }
+  }
 
-    if (failed.isNotEmpty) {
-      stdout.writeln('\nFailed:');
-      for (final check in failed) {
-        stdout.writeln('  ${check.name}: ${check.detail}');
+  /// Waits up to [timeout] for an event from [side], reported since the event
+  /// at index [since], that passes [test].
+  Future<List<String>?> _waitFor(
+    String side,
+    bool Function(List<String> fields) test,
+    Duration timeout, {
+    required int since,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (true) {
+      for (final event in _events.skip(since)) {
+        if (event.side == side && test(event.fields)) return event.fields;
+      }
+      if (DateTime.now().isAfter(deadline)) return null;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+
+  static bool _linkUp(List<String> f) =>
+      f.length > 1 && f[0] == 'link' && f[1] == 'up';
+
+  static bool _linkDown(List<String> f) =>
+      f.length > 2 && f[0] == 'link' && f[1] == 'down';
+
+  void _manual(String name, String outcome, String detail) =>
+      _record(_Check('manual', name, outcome, detail, _runIndex));
+
+  void _skipManual(List<String> names, String why) {
+    for (final name in names) {
+      _manual(name, 'SKIP', why);
+    }
+  }
+
+  /// Bluetooth turned off and on again by hand, on the peripheral and then on
+  /// the central, while the central keeps a link up whenever it can.
+  ///
+  /// The central half reports the link going down and coming back as events,
+  /// and the peripheral half reports its state and whether it advertised again;
+  /// the checks are made here, from those, against the moment each prompt was
+  /// shown, since the operator may act before pressing Enter.
+  Future<void> _manualSteps(int runStart) async {
+    stdout.writeln('\nManual steps. Leave both apps in the foreground.');
+
+    const peripheralSteps = [
+      'manual.peripheralOff.centralDisconnected',
+      'manual.peripheralOff.peripheralState',
+      'manual.peripheralOn.advertising',
+      'manual.peripheralOn.centralReconnected',
+    ];
+    const centralSteps = [
+      'manual.centralOff.centralDisconnected',
+      'manual.centralOff.centralState',
+      'manual.centralOn.centralReconnected',
+    ];
+
+    final up = await _waitFor(
+      'central',
+      _linkUp,
+      const Duration(seconds: 90),
+      since: runStart,
+    );
+    if (up == null) {
+      _manual('manual.linkUp', 'FAIL', 'the central never brought a link up');
+      _skipManual([...peripheralSteps, ...centralSteps], 'no link to break');
+      return;
+    }
+    _manual('manual.linkUp', 'PASS', up.length > 2 ? up[2] : 'up');
+
+    // The peripheral's radio.
+    var mark = _events.length;
+    if (!await _ask('Turn Bluetooth OFF on the PERIPHERAL '
+        '(${peripheralDevice.name})')) {
+      _skipManual(peripheralSteps, 'skipped');
+    } else {
+      final down = await _waitFor(
+        'central',
+        _linkDown,
+        const Duration(seconds: 30),
+        since: mark,
+      );
+      _manual(
+        'manual.peripheralOff.centralDisconnected',
+        down != null && down[2] == 'disconnected' ? 'PASS' : 'FAIL',
+        down == null
+            ? 'the central reported nothing within 30s'
+            : 'link down: ${down[2]}',
+      );
+      final off = await _waitFor(
+        'peripheral',
+        (f) =>
+            f.length > 1 &&
+            f[0] == 'state' &&
+            (f[1] == 'poweredOff' || f[1] == 'idle'),
+        const Duration(seconds: 30),
+        since: mark,
+      );
+      _manual(
+        'manual.peripheralOff.peripheralState',
+        off != null ? 'PASS' : 'FAIL',
+        off != null ? off[1] : 'no poweredOff or idle state within 30s',
+      );
+
+      mark = _events.length;
+      if (!await _ask('Turn Bluetooth back ON on the PERIPHERAL')) {
+        _skipManual(peripheralSteps.sublist(2), 'skipped');
+      } else {
+        final back = await _waitFor(
+          'peripheral',
+          (f) => f.isNotEmpty && f[0] == 'radio_back',
+          const Duration(seconds: 60),
+          since: mark,
+        );
+        final started = back != null &&
+            back.length > 2 &&
+            back[1] == 'started' &&
+            back[2] == 'ready';
+        _manual(
+          'manual.peripheralOn.advertising',
+          started ? 'PASS' : 'FAIL',
+          back == null
+              ? 'the peripheral never started again within 60s'
+              : back.sublist(1).join(' '),
+        );
+        final again = await _waitFor(
+          'central',
+          _linkUp,
+          const Duration(seconds: 90),
+          since: mark,
+        );
+        _manual(
+          'manual.peripheralOn.centralReconnected',
+          again != null ? 'PASS' : 'FAIL',
+          again != null ? 'connected and echoed' : 'no link within 90s',
+        );
       }
     }
 
+    // The central's radio, which needs a link to break.
+    final lastLink = _events.lastWhereOrNull(
+      (e) =>
+          e.side == 'central' &&
+          e.fields.firstOrNull == 'link' &&
+          e.fields.length > 1 &&
+          e.fields[1] != 'retrying',
+    );
+    if (lastLink == null || !_linkUp(lastLink.fields)) {
+      _skipManual(centralSteps, 'no link to break');
+      return;
+    }
+
+    mark = _events.length;
+    if (!await _ask('Turn Bluetooth OFF on the CENTRAL '
+        '(${centralDevice.name})')) {
+      _skipManual(centralSteps, 'skipped');
+      return;
+    }
+    final down = await _waitFor(
+      'central',
+      _linkDown,
+      const Duration(seconds: 30),
+      since: mark,
+    );
+    _manual(
+      'manual.centralOff.centralDisconnected',
+      down != null && down[2] == 'disconnected' ? 'PASS' : 'FAIL',
+      down == null
+          ? 'the central reported nothing within 30s'
+          : down[2] == 'disconnected'
+              ? 'disconnected'
+              : 'the radio went off but the connection was never reported '
+                  'disconnected',
+    );
+    final off = await _waitFor(
+      'central',
+      (f) => f.length > 1 && f[0] == 'centralState' && f[1] == 'poweredOff',
+      const Duration(seconds: 30),
+      since: mark,
+    );
+    _manual(
+      'manual.centralOff.centralState',
+      off != null ? 'PASS' : 'FAIL',
+      off != null ? 'poweredOff' : 'no poweredOff state within 30s',
+    );
+    final seen = [
+      for (final event in _events.skip(mark))
+        if (event.side == 'peripheral' && event.fields.firstOrNull == 'state')
+          event.fields[1],
+    ];
+    _manual(
+      'manual.centralOff.peripheralSaw',
+      'INFO',
+      seen.isEmpty ? 'no state change' : seen.join(' -> '),
+    );
+
+    mark = _events.length;
+    if (!await _ask('Turn Bluetooth back ON on the CENTRAL')) {
+      _skipManual(centralSteps.sublist(2), 'skipped');
+      return;
+    }
+    final again = await _waitFor(
+      'central',
+      _linkUp,
+      const Duration(seconds: 90),
+      since: mark,
+    );
+    _manual(
+      'manual.centralOn.centralReconnected',
+      again != null ? 'PASS' : 'FAIL',
+      again != null ? 'connected and echoed' : 'no link within 90s',
+    );
+  }
+
+  void _summarise() {
+    int count(Iterable<_Check> checks, String outcome) =>
+        checks.where((c) => c.outcome == outcome).length;
+
+    final failed = _checks.where((c) => c.outcome == 'FAIL').toList();
+    if (failed.isNotEmpty) {
+      stdout.writeln('\nFailed:');
+      for (final check in failed) {
+        final run = repeat > 1 ? 'run ${check.run}, ' : '';
+        stdout.writeln('  $run${check.side} ${check.name}: ${check.detail}');
+      }
+    }
+
+    // The tail only: a burst alone is a hundred lines, and the log has all.
     if (_peripheralEvents.isNotEmpty) {
-      stdout.writeln('\nWhat the peripheral saw:');
-      for (final event in _peripheralEvents) {
+      const shown = 30;
+      stdout.writeln('\nWhat the peripheral saw last:');
+      if (_peripheralEvents.length > shown) {
+        stdout.writeln('  (${_peripheralEvents.length - shown} earlier ones '
+            'are in peripheral.log)');
+      }
+      for (final event in _peripheralEvents.skip(
+        _peripheralEvents.length > shown ? _peripheralEvents.length - shown : 0,
+      )) {
         stdout.writeln('  $event');
       }
     }
 
-    if (!finished) {
+    for (final run in _unfinished) {
       stdout.writeln(
-        '\nThe central never reported finishing, so the list above is '
-        'whatever it managed before it stopped.',
+        '\nThe central${repeat > 1 ? ' in run $run' : ''} never reported '
+        'finishing, so its checks are whatever it managed before it stopped.',
       );
     }
+
+    if (repeat > 1) {
+      stdout.writeln();
+      for (var run = 1; run <= repeat; run++) {
+        final checks = _checks.where((c) => c.run == run);
+        stdout.writeln('  run $run: ${count(checks, 'PASS')} passed, '
+            '${count(checks, 'FAIL')} failed, '
+            '${count(checks, 'SKIP')} skipped');
+      }
+    }
+
+    final pair = '${_peripheralPlatform ?? peripheralDevice.platform} -> '
+        '${_centralPlatform ?? centralDevice.platform}';
+    final runs = repeat > 1 ? ' over $repeat runs' : '';
+    stdout
+      ..writeln()
+      ..writeln('$pair: ${count(_checks, 'PASS')} passed, ${failed.length} '
+          'failed, ${count(_checks, 'SKIP')} skipped$runs');
   }
 
   /// Asks `flutter run` to quit, and kills it if it will not.
@@ -449,5 +873,15 @@ class _Run {
         return -1;
       },
     );
+  }
+}
+
+extension<T> on Iterable<T> {
+  T? lastWhereOrNull(bool Function(T element) test) {
+    T? found;
+    for (final element in this) {
+      if (test(element)) found = element;
+    }
+    return found;
   }
 }
