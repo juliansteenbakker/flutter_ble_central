@@ -210,8 +210,8 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       adapter.propertiesChanged.listen((changed) {
         if (changed.contains('Powered')) publishState();
         // Powering off, for one, ends discovery without asking.
-        if (changed.contains('Discovering') &&
-            !adapter.discovering &&
+        if ((changed.contains('Discovering') && !adapter.discovering ||
+                changed.contains('Powered') && !adapter.powered) &&
             adapter.address == _adapter?.address) {
           _discovering = false;
         }
@@ -287,11 +287,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
 
     _scanning = true;
     try {
-      await adapter.setDiscoveryFilter(
-        uuids: _scanServices.isEmpty ? null : _scanServices.toList(),
-        transport: 'le',
-        duplicateData: true,
-      );
+      await _setFilter(adapter);
       await _startDiscovery(adapter);
     } on Object {
       await _stopScan();
@@ -343,13 +339,18 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
     _scanSubscriptions.clear();
     if (!_scanning) return;
     _scanning = false;
-    if (_lookups > 0) {
-      // A connect still looking for its peripheral needs the app's filter
-      // gone.
-      await _adapter?.setDiscoveryFilter(transport: 'le').catchError((_) {});
-    }
     await _releaseDiscovery();
   }
+
+  /// A connect looking for its peripheral needs every device, so the app's
+  /// services are only filtered in [_report] meanwhile.
+  Future<void> _setFilter(BlueZAdapter adapter) => adapter.setDiscoveryFilter(
+        uuids: _lookups > 0 || _scanServices.isEmpty
+            ? null
+            : _scanServices.toList(),
+        transport: 'le',
+        duplicateData: _scanning ? true : null,
+      );
 
   Future<void> _startDiscovery(BlueZAdapter adapter) async {
     if (_discovering) return;
@@ -411,12 +412,14 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         .timeout(timeout, onTimeout: () => null);
     _lookups++;
     try {
-      // A scan the app started keeps its own filter.
-      if (!_scanning) await adapter.setDiscoveryFilter(transport: 'le');
+      await _setFilter(adapter);
       await _startDiscovery(adapter);
       return await found ?? await _device(address);
     } finally {
       _lookups--;
+      if (_lookups == 0 && _scanning) {
+        await _setFilter(adapter).catchError((_) {});
+      }
       await _releaseDiscovery();
     }
   }

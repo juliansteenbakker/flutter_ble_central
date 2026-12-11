@@ -59,6 +59,22 @@ class MockBlueZ {
   /// Ends discovery without being asked, as powering off does.
   Future<void> interruptDiscovery() => _adapter._setDiscovering(false);
 
+  /// Turns the adapter off and on. Only Powered is reported, so the end of
+  /// discovery has to be told from that.
+  Future<void> powerCycle() async {
+    _adapter._discovering = false;
+    for (final powered in [false, true]) {
+      _adapter._powered = powered;
+      await _adapter.emitPropertiesChanged(
+        _adapterInterface,
+        changedProperties: {'Powered': DBusBoolean(powered)},
+      );
+    }
+  }
+
+  /// The services discovery is filtered on, if any.
+  List<String>? get filterUuids => _adapter._uuids;
+
   /// Drops the link to [address], as if the peripheral went away.
   Future<void> dropLink(String address) =>
       _adapter._devices[address]!._disconnect();
@@ -81,12 +97,14 @@ class _Adapter extends DBusObject {
   final List<String> _peripherals;
   final Map<String, _Device> _devices = {};
   bool _discovering = false;
+  bool _powered = true;
+  List<String>? _uuids;
 
   @override
   Map<String, Map<String, DBusValue>> get interfacesAndProperties => {
         _adapterInterface: {
           'Address': const DBusString('00:11:22:33:44:55'),
-          'Powered': const DBusBoolean(true),
+          'Powered': DBusBoolean(_powered),
           'Discovering': DBusBoolean(_discovering),
         },
       };
@@ -98,24 +116,19 @@ class _Adapter extends DBusObject {
     }
     switch (call.name) {
       case 'SetDiscoveryFilter':
+        _uuids = call.values[0]
+            .asStringVariantDict()['UUIDs']
+            ?.asStringArray()
+            .toList();
+        // A new filter applies to the discovery that is running.
+        if (_discovering) await _find();
         return DBusMethodSuccessResponse();
       case 'StartDiscovery':
         if (_discovering) {
           return DBusMethodErrorResponse('org.bluez.Error.InProgress');
         }
         await _setDiscovering(true);
-        for (final address in _peripherals) {
-          final known = _devices[address];
-          if (known == null) {
-            final device = _devices[address] = _Device(this, address);
-            await _mock._client.registerObject(device);
-          } else {
-            await known.emitPropertiesChanged(
-              _deviceInterface,
-              changedProperties: {'RSSI': const DBusInt16(-42)},
-            );
-          }
-        }
+        await _find();
         return DBusMethodSuccessResponse();
       case 'StopDiscovery':
         if (!_discovering) {
@@ -134,6 +147,25 @@ class _Adapter extends DBusObject {
         return DBusMethodSuccessResponse();
       default:
         return DBusMethodErrorResponse.unknownMethod();
+    }
+  }
+
+  /// Finds the peripherals that pass the filter; each has only the echo
+  /// service.
+  Future<void> _find() async {
+    final uuids = _uuids;
+    if (uuids != null && !uuids.contains(echoService)) return;
+    for (final address in _peripherals) {
+      final known = _devices[address];
+      if (known == null) {
+        final device = _devices[address] = _Device(this, address);
+        await _mock._client.registerObject(device);
+      } else {
+        await known.emitPropertiesChanged(
+          _deviceInterface,
+          changedProperties: {'RSSI': const DBusInt16(-42)},
+        );
+      }
     }
   }
 
