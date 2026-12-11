@@ -701,6 +701,9 @@ winrt::fire_and_forget FlutterBleCentralPlugin::BluetoothLEWatcher_Received(
     // Switch to UI thread before sending to Flutter
     co_await ui_thread_;
     if (!*alive) co_return;
+    // Queued before stop() let go of this watcher; the scan it belongs to is
+    // over, and its filter with it.
+    if (sender != bluetoothLEWatcher) co_return;
 
     // Fold this packet into what the peripheral has already said. Only what it
     // carries is taken: the fields it left out are the ones that were in the
