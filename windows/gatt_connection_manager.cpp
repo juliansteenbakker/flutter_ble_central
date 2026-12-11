@@ -1,6 +1,7 @@
 #include "gatt_connection_manager.h"
 
 #include <array>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -202,11 +203,8 @@ void GattConnectionManager::Close(const std::string& key) {
   // Revoke before releasing: an event arriving afterwards would run against a
   // connection that is already gone.
   try {
-    for (auto& [characteristic_key, token] : connection.value_tokens) {
-      auto found = connection.characteristics.find(characteristic_key);
-      if (found != connection.characteristics.end()) {
-        found->second.ValueChanged(token);
-      }
+    for (auto& [_, subscription] : connection.subscriptions) {
+      subscription.characteristic.ValueChanged(subscription.token);
     }
     if (connection.device && connection.connection_status_token) {
       connection.device.ConnectionStatusChanged(connection.connection_status_token);
@@ -289,19 +287,37 @@ winrt::fire_and_forget GattConnectionManager::OnConnectionStatusChanged(
 winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
                                                       MethodResult result) {
   auto lifetime = alive_;
+  auto ui_thread = ui_thread_;
   auto key = std::to_string(address);
-  // Set where the pending entry is made. A failure tears down only that entry,
-  // since a disconnect and a newer connect may have replaced it meanwhile.
+  // The entry this call made, so the failure path tears down only that one,
+  // and whether Dart has its answer already.
   uint32_t token = 0;
-  auto close_ours = [this, &key, &token] {
-    auto* connection = Find(key);
-    if (token != 0 && connection && connection->token == token) Close(key);
-  };
+  auto answered = false;
+  std::optional<std::string> failure;
 
   try {
-    if (Find(key)) {
-      result->Error("CONNECTION_ERROR", "Already connected to device");
-      co_return;
+    if (auto* existing = Find(key)) {
+      auto linked = false;
+      try {
+        linked = existing->device && existing->device.ConnectionStatus() ==
+                                         BluetoothConnectionStatus::Connected;
+      } catch (...) {
+      }
+      if (linked) {
+        result->Error("CONNECTION_ERROR", "Already connected to device");
+        co_return;
+      }
+      auto connecting = existing->pending || existing->state == ConnectionState::Connecting;
+      if (connecting) {
+        result->Error("CONNECTION_ERROR", "Already connecting to device");
+        co_return;
+      }
+      // The link dropped and left the entry behind; start again from scratch.
+      // The drop may not have reached Dart yet, so it is reported first.
+      if (existing->state != ConnectionState::Disconnected) {
+        PublishState(key, ConnectionState::Disconnected);
+      }
+      Close(key);
     }
 
     // Recorded before the first wait, so a disconnect in the meantime has an
@@ -318,7 +334,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // session open with MaintainConnection is what brings the link up, and the
     // radio reports it through ConnectionStatusChanged.
     auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     if (cancelled()) {
@@ -334,7 +350,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     }
 
     auto session = co_await GattSession::FromDeviceIdAsync(device.BluetoothDeviceId());
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // Cancelled while the session opened; it is dropped rather than left
@@ -370,6 +386,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     connection.mtu_settled = negotiated > 23;
     if (negotiated > 23) PublishMtu(key, negotiated);
 
+    answered = true;
     result->Success();
 
     // Report where the link already is. A peripheral another app is talking to
@@ -386,7 +403,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // for its database. Without this a connect to an unpaired peripheral sits
     // in connecting until it times out, and the peripheral never sees it.
     co_await device.GetGattServicesAsync(BluetoothCacheMode::Uncached);
-    co_await ui_thread_;
+    co_await ui_thread;
     if (!lifetime->load()) co_return;
 
     // Closed, or reconnected under the same address, while the request was out.
@@ -398,11 +415,31 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
       PublishState(key, ConnectionState::Connected);
     }
   } catch (const winrt::hresult_error& error) {
-    close_ours();
-    result->Error("CONNECTION_ERROR", winrt::to_string(error.message()));
+    failure = winrt::to_string(error.message());
   } catch (...) {
-    close_ours();
-    result->Error("CONNECTION_ERROR", "Failed to connect");
+    failure = "Failed to connect";
+  }
+  if (!failure) co_return;
+
+  try {
+    // The exception may have surfaced on the thread pool. The apartment is a
+    // copy, since teardown may have run while this call waited.
+    co_await ui_thread;
+    if (!lifetime->load()) co_return;
+
+    // A disconnect and a new connect may have replaced this call's entry while
+    // it waited on the peripheral; that one is not this call's to tear down.
+    auto* connection = Find(key);
+    auto ours = token != 0 && connection && connection->token == token;
+    if (ours) Close(key);
+    if (!answered) {
+      result->Error("CONNECTION_ERROR", *failure);
+    } else if (ours && on_state_) {
+      // Dart already has its answer, so the failure goes out as a state.
+      on_state_(key, ConnectionState::Disconnected);
+    }
+  } catch (...) {
+    // An exception leaving here would take the process with it.
   }
 }
 
@@ -535,6 +572,28 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
       result->Error("SERVICE_DISCOVERY_ERROR",
                     "Disconnected before discovery finished");
       co_return;
+    }
+
+    // The peripheral keeps notifying across a rediscovery, but Windows only
+    // delivers to handlers on the objects it just handed out, so each
+    // subscription moves over to its new characteristic.
+    auto& subscriptions = current->subscriptions;
+    for (auto it = subscriptions.begin(); it != subscriptions.end();) {
+      try {
+        it->second.characteristic.ValueChanged(it->second.token);
+      } catch (...) {
+      }
+      auto found = characteristics.find(it->first);
+      if (found == characteristics.end()) {
+        it = subscriptions.erase(it);
+        continue;
+      }
+      try {
+        it->second = {found->second, Subscribe(key, it->first, found->second)};
+        ++it;
+      } catch (...) {
+        it = subscriptions.erase(it);
+      }
     }
 
     current->services = std::move(services);
@@ -692,26 +751,20 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
       co_return;
     }
 
-    auto existing = connection->value_tokens.find(characteristic_key);
+    auto existing = connection->subscriptions.find(characteristic_key);
     if (enable) {
-      if (existing == connection->value_tokens.end()) {
-        auto service_uuid_string = FormatUuid(service_uuid);
-        auto characteristic_uuid_string = FormatUuid(characteristic_uuid);
-        // The lifetime flag is captured rather than read off `this`, so that a
-        // notification still on the thread pool after teardown returns without
-        // touching the manager at all.
-        auto token = characteristic.ValueChanged(
-            [this, lifetime, key, service_uuid_string, characteristic_uuid_string](
-                GattCharacteristic const&, GattValueChangedEventArgs const& args) {
-              if (!lifetime->load()) return;
-              PublishValue(key, service_uuid_string, characteristic_uuid_string,
-                           ToBytes(args.CharacteristicValue()));
-            });
-        connection->value_tokens[characteristic_key] = token;
+      if (existing == connection->subscriptions.end()) {
+        // A discovery that finished during the write replaced the object.
+        auto cached = connection->characteristics.find(characteristic_key);
+        if (cached != connection->characteristics.end()) {
+          characteristic = cached->second;
+        }
+        connection->subscriptions[characteristic_key] = {
+            characteristic, Subscribe(key, characteristic_key, characteristic)};
       }
-    } else if (existing != connection->value_tokens.end()) {
-      characteristic.ValueChanged(existing->second);
-      connection->value_tokens.erase(existing);
+    } else if (existing != connection->subscriptions.end()) {
+      existing->second.characteristic.ValueChanged(existing->second.token);
+      connection->subscriptions.erase(existing);
     }
 
     result->Success();
@@ -720,6 +773,25 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
   } catch (...) {
     result->Error("NOTIFICATION_ERROR", "Failed to change the notification");
   }
+}
+
+winrt::event_token GattConnectionManager::Subscribe(
+    const std::string& key, const std::string& characteristic_key,
+    GattCharacteristic const& characteristic) {
+  auto lifetime = alive_;
+  auto separator = characteristic_key.find('/');
+  auto service_uuid = characteristic_key.substr(0, separator);
+  auto characteristic_uuid = characteristic_key.substr(separator + 1);
+  // The lifetime flag is captured rather than read off `this`, so that a
+  // notification still on the thread pool after teardown returns without
+  // touching the manager at all.
+  return characteristic.ValueChanged(
+      [this, lifetime, key, service_uuid, characteristic_uuid](
+          GattCharacteristic const&, GattValueChangedEventArgs const& args) {
+        if (!lifetime->load()) return;
+        PublishValue(key, service_uuid, characteristic_uuid,
+                     ToBytes(args.CharacteristicValue()));
+      });
 }
 
 winrt::fire_and_forget GattConnectionManager::PublishValue(
