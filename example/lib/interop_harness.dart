@@ -1297,6 +1297,14 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   /// reports mean; this only brings the link back whenever it can.
   Future<void> _watchLink() async {
     while (mounted) {
+      // Scanning with the radio off would ask the user to turn it on, which
+      // is the step the operator is about to take, so wait for it instead.
+      if (_centralState == CentralState.poweredOff) {
+        await _ble.onCentralStateChanged.firstWhere(
+          (state) => state != CentralState.poweredOff,
+        );
+        continue;
+      }
       try {
         final address = await _scanFor();
         _address = address;
