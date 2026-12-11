@@ -356,7 +356,10 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
   /// waits for the first.
   Future<void> _connectOnce(String address, int timeoutSeconds) async {
     final pending = _connecting[address];
-    if (pending != null) return await pending;
+    if (pending != null) {
+      await pending;
+      return;
+    }
     final connecting = _connect(address, timeoutSeconds);
     _connecting[address] = connecting;
     try {
