@@ -50,6 +50,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
   final Map<String, StreamController<Object?>> _events = {};
   final Map<String, _Peripheral> _peripherals = {};
   final Map<String, Future<void>> _connecting = {};
+  final Set<String> _cancelled = {};
   final List<StreamSubscription<Object?>> _scanSubscriptions = [];
   Set<String> _scanServices = const {};
   bool _scanning = false;
@@ -96,13 +97,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         await _connectOnce(address(), args['timeout'] as int? ?? 15);
         result = null;
       case 'disconnect':
-        final device =
-            _peripherals[address()]?.device ?? await _device(address());
-        // Disconnect also cancels a connect that is still running.
-        if (device != null &&
-            (device.connected || _connecting.containsKey(address()))) {
-          await device.disconnect();
-        }
+        await _disconnect(address());
         result = null;
       case 'getConnectionState':
         final device = await _device(address());
@@ -256,7 +251,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       _peripherals[address] ??
       (throw PlatformException(code: code, message: 'Device not connected'));
 
-  /// Drops [peripheral], whose link is gone or whose device BlueZ removed.
+  /// Drops [peripheral], whose connect failed or whose device BlueZ removed.
   void _forget(_Peripheral peripheral) {
     final address = peripheral._address;
     if (identical(_peripherals[address], peripheral)) {
@@ -368,6 +363,29 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       await connecting;
     } finally {
       unawaited(_connecting.remove(address));
+      _cancelled.remove(address);
+    }
+  }
+
+  /// Disconnects only what this plugin connected, and cancels a connect that
+  /// is still running.
+  Future<void> _disconnect(String address) async {
+    final peripheral = _peripherals[address];
+    if (_connecting.containsKey(address)) {
+      _cancelled.add(address);
+      final device = peripheral?.device ?? await _device(address);
+      await device?.disconnect();
+    } else if (peripheral != null && peripheral.device.connected) {
+      await peripheral.device.disconnect();
+    }
+  }
+
+  void _throwIfCancelled(String address) {
+    if (_cancelled.contains(address)) {
+      throw PlatformException(
+        code: 'CONNECTION_ERROR',
+        message: 'Connect cancelled by disconnect',
+      );
     }
   }
 
@@ -380,13 +398,17 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
         message: 'No peripheral with that address is in range',
       );
     }
+    _throwIfCancelled(address);
+    // A peripheral outlives a dropped link, so BlueZ reconnecting a trusted
+    // device on its own is still reported. A new device object needs a new one.
     final known = _peripherals[address];
-    if (device.connected && known != null && known.device.path == device.path) {
-      _publishState(address, _gattConnected);
-      return;
+    final _Peripheral peripheral;
+    if (known != null && known.device.path == device.path) {
+      peripheral = known;
+    } else {
+      if (known != null) _forget(known);
+      peripheral = _peripherals[address] = _Peripheral(this, device);
     }
-    if (known != null) _forget(known);
-    final peripheral = _peripherals[address] = _Peripheral(this, device);
     if (device.connected) {
       _publishState(address, _gattConnected);
       return;
@@ -493,7 +515,7 @@ class _Peripheral {
         'address': _address,
         'state': device.connected ? _gattConnected : _gattDisconnected,
       });
-      if (!device.connected) _owner._forget(this);
+      if (!device.connected) _dropNotifications();
     });
   }
 
@@ -513,15 +535,30 @@ class _Peripheral {
 
   Future<List<Object?>> discover() async {
     if (!device.servicesResolved) {
+      if (!device.connected && !_owner._connecting.containsKey(_address)) {
+        throw _discoveryError('Device not connected');
+      }
       // Ends early when the link drops or BlueZ removes the device.
-      await Future.any([
-        device.propertiesChanged
-            .firstWhere((_) => device.servicesResolved || !device.connected),
-        _closed.future,
-      ]).timeout(
-        const Duration(seconds: 30),
-        onTimeout: () => throw _discoveryError('Service discovery timed out'),
-      );
+      final done = Completer<void>();
+      void finish() {
+        if (!done.isCompleted) done.complete();
+      }
+
+      final changes = device.propertiesChanged.listen((changed) {
+        if (changed.contains('ServicesResolved') && device.servicesResolved ||
+            changed.contains('Connected') && !device.connected) {
+          finish();
+        }
+      });
+      unawaited(_closed.future.then((_) => finish()));
+      try {
+        await done.future.timeout(
+          const Duration(seconds: 30),
+          onTimeout: () => throw _discoveryError('Service discovery timed out'),
+        );
+      } finally {
+        await changes.cancel();
+      }
       if (_closed.isCompleted || !device.servicesResolved) {
         throw _discoveryError('Device not connected');
       }
