@@ -1299,15 +1299,14 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
   /// reports mean; this only brings the link back whenever it can.
   Future<void> _watchLink() async {
     while (mounted) {
-      // Scanning with the radio off would ask the user to turn it on, which
-      // is the step the operator is about to take, so wait for it instead.
-      // Asked rather than taken from the state stream, since the link can
-      // drop before the radio going off is reported there.
-      if (!await _ble.isBluetoothOn) {
-        await Future<void>.delayed(const Duration(seconds: 1));
-        continue;
-      }
       try {
+        // Scanning with the radio off would ask the user to turn it on, which
+        // is the step the operator is about to take, so wait for it instead.
+        // Asked rather than taken from the state stream, since the link can
+        // drop before the radio going off is reported there.
+        if (!await _ble.isBluetoothOn) {
+          throw StateError('Bluetooth is not on');
+        }
         final address = await _scanFor();
         _address = address;
         await _openLink(address);
