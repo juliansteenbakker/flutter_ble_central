@@ -121,13 +121,13 @@ class GattConnectionManager(
     /**
      * Represents a GATT operation (read, write, etc.)
      *
-     * [callback] and [uuid] name the callback that finishes it, so a late
+     * [callback] and [target] name the callback that finishes it, so a late
      * callback from an operation that already timed out can't finish the next one.
      */
     private class GattOperation(
         val address: String,
         val callback: GattCallback,
-        val uuid: UUID?,
+        val target: String,
         val operation: () -> Boolean,
         val onSuccess: (() -> Unit)? = null,
         val onError: ((String) -> Unit)? = null
@@ -305,7 +305,7 @@ class GattConnectionManager(
         enqueueOperation(GattOperation(
             address = address,
             callback = GattCallback.CHARACTERISTIC_READ,
-            uuid = characteristic.uuid,
+            target = target(characteristic),
             operation = {
                 // Store callbacks before initiating read
                 characteristicReadCallbacks[key] = Pair(onComplete, onError)
@@ -356,7 +356,7 @@ class GattConnectionManager(
         enqueueOperation(GattOperation(
             address = address,
             callback = GattCallback.CHARACTERISTIC_WRITE,
-            uuid = characteristic.uuid,
+            target = target(characteristic),
             operation = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val writeType = if (withoutResponse) {
@@ -417,7 +417,7 @@ class GattConnectionManager(
         enqueueOperation(GattOperation(
             address = address,
             callback = GattCallback.DESCRIPTOR_WRITE,
-            uuid = UUID.fromString(CCCD_UUID),
+            target = "${target(characteristic)}:$CCCD_UUID",
             operation = {
                 val gatt = gattConnections[address]
                 if (gatt == null) {
@@ -487,7 +487,7 @@ class GattConnectionManager(
         enqueueOperation(GattOperation(
             address = address,
             callback = GattCallback.DESCRIPTOR_READ,
-            uuid = descriptor.uuid,
+            target = target(descriptor),
             operation = {
                 // Store callbacks before initiating read
                 descriptorReadCallbacks[key] = Pair(onComplete, onError)
@@ -517,7 +517,7 @@ class GattConnectionManager(
         enqueueOperation(GattOperation(
             address = address,
             callback = GattCallback.DESCRIPTOR_WRITE,
-            uuid = parseUuid(descriptorUuid),
+            target = "${parseUuid(serviceUuid)}:${parseUuid(characteristicUuid)}:${parseUuid(descriptorUuid)}",
             operation = {
                 val descriptor = getDescriptor(address, serviceUuid, characteristicUuid, descriptorUuid)
                 if (descriptor == null) {
@@ -632,7 +632,7 @@ class GattConnectionManager(
                 } else {
                     callbacks?.second?.invoke("Characteristic read failed: ${getGattStatusMessage(status)}")
                 }
-                completeOperation(address, GattCallback.CHARACTERISTIC_READ, characteristic.uuid, status == BluetoothGatt.GATT_SUCCESS)
+                completeOperation(address, GattCallback.CHARACTERISTIC_READ, target(characteristic), status == BluetoothGatt.GATT_SUCCESS)
             }
 
             @Deprecated("Deprecated in API level 33")
@@ -652,7 +652,7 @@ class GattConnectionManager(
                 characteristic: BluetoothGattCharacteristic,
                 status: Int
             ) {
-                completeOperation(address, GattCallback.CHARACTERISTIC_WRITE, characteristic.uuid, status == BluetoothGatt.GATT_SUCCESS)
+                completeOperation(address, GattCallback.CHARACTERISTIC_WRITE, target(characteristic), status == BluetoothGatt.GATT_SUCCESS)
             }
 
             override fun onCharacteristicChanged(
@@ -693,7 +693,7 @@ class GattConnectionManager(
                 } else {
                     callbacks?.second?.invoke("Descriptor read failed: ${getGattStatusMessage(status)}")
                 }
-                completeOperation(address, GattCallback.DESCRIPTOR_READ, descriptor.uuid, status == BluetoothGatt.GATT_SUCCESS)
+                completeOperation(address, GattCallback.DESCRIPTOR_READ, target(descriptor), status == BluetoothGatt.GATT_SUCCESS)
             }
 
             @Deprecated("Deprecated in API level 33")
@@ -713,7 +713,7 @@ class GattConnectionManager(
                 descriptor: BluetoothGattDescriptor,
                 status: Int
             ) {
-                completeOperation(address, GattCallback.DESCRIPTOR_WRITE, descriptor.uuid, status == BluetoothGatt.GATT_SUCCESS)
+                completeOperation(address, GattCallback.DESCRIPTOR_WRITE, target(descriptor), status == BluetoothGatt.GATT_SUCCESS)
             }
 
             override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
@@ -888,10 +888,16 @@ class GattConnectionManager(
         return true
     }
 
-    private fun completeOperation(address: String, callback: GattCallback, uuid: UUID, success: Boolean) {
+    private fun target(characteristic: BluetoothGattCharacteristic) =
+        "${characteristic.service.uuid}:${characteristic.uuid}"
+
+    private fun target(descriptor: BluetoothGattDescriptor) =
+        "${target(descriptor.characteristic)}:${descriptor.uuid}"
+
+    private fun completeOperation(address: String, callback: GattCallback, target: String, success: Boolean) {
         val operation = synchronized(queueLock) { currentOperations[address] }
-        if (operation == null || operation.callback != callback || operation.uuid != uuid) {
-            Log.w(TAG, "Ignoring $callback for $uuid on $address, no operation is waiting for it")
+        if (operation == null || operation.callback != callback || operation.target != target) {
+            Log.w(TAG, "Ignoring $callback for $target on $address, no operation is waiting for it")
             return
         }
         if (!finishOperation(operation)) return
