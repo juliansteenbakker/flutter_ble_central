@@ -286,7 +286,8 @@ class FlutterBleCentralPlugin :
         scanSettings.setLegacy(it)
       }
       (arguments["phy"] as Int?)?.let {
-        scanSettings.setPhy(it)
+        // Dart's Phy.phyLeAllSupported is 4; Android's value for it is 255.
+        scanSettings.setPhy(if (it == 4) ScanSettings.PHY_LE_ALL_SUPPORTED else it)
       }
     }
 
