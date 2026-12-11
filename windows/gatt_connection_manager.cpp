@@ -375,14 +375,25 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
       if (!lifetime->load()) co_return;
       if (device || cancelled() || attempt == 10) break;
       if (!lookup.watcher) {
-        lookup.watcher = Windows::Devices::Bluetooth::Advertisement::
-            BluetoothLEAdvertisementWatcher();
-        lookup.watcher.ScanningMode(Windows::Devices::Bluetooth::Advertisement::
-                                        BluetoothLEScanningMode::Active);
-        // Windows will not start a watcher nobody listens to; what it hears
-        // matters only to the radio.
-        lookup.watcher.Received([](auto&&, auto&&) {});
-        lookup.watcher.Start();
+        try {
+          lookup.watcher = Windows::Devices::Bluetooth::Advertisement::
+              BluetoothLEAdvertisementWatcher();
+          lookup.watcher.ScanningMode(Windows::Devices::Bluetooth::Advertisement::
+                                          BluetoothLEScanningMode::Active);
+          // Windows will not start a watcher nobody listens to; what it hears
+          // matters only to the radio.
+          lookup.watcher.Received([](auto&&, auto&&) {});
+          lookup.watcher.Start();
+        } catch (...) {
+          lookup.Stop();
+          break;
+        }
+      }
+      // Stopped by the radio, which is off or refused the scan: nothing will
+      // be heard, so waiting longer cannot help.
+      if (lookup.watcher.Status() == Windows::Devices::Bluetooth::Advertisement::
+                                         BluetoothLEAdvertisementWatcherStatus::Aborted) {
+        break;
       }
       co_await winrt::resume_after(std::chrono::seconds(1));
       co_await ui_thread;
