@@ -40,8 +40,8 @@ final class CentralManagerDelegate: NSObject, CBCentralManagerDelegate {
     /// relaunched the app into the background.
     typealias RestoreHandler = ([CBPeripheral]) -> Void
 
-    /// Set once the GATT connection manager exists. It cannot be handed in here,
-    /// since it needs the central manager that this delegate is built with.
+    /// Set before the central manager is created, so that a restore it reports
+    /// straight away is not missed.
     var onConnect: ConnectionHandler?
     var onConnectFailed: ConnectionHandler?
     var onDisconnect: ConnectionHandler?
