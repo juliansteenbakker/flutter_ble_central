@@ -302,13 +302,9 @@ class GattConnectionManager(
             return
         }
 
-        // Check if already discovered
-        discoveredServices[address]?.let { services ->
-            onComplete(serializeServices(services))
-            return
-        }
-
-        // Store callbacks for later invocation
+        // Discovered again every time rather than answered from the last
+        // result: a peripheral can change its services on the same link without
+        // onServiceChanged ever arriving.
         if (!awaitCallback(serviceDiscoveryCallbacks, address, Pair(onComplete, onError), "Service discovery")) return
 
         // Trigger discovery
