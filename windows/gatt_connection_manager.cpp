@@ -291,9 +291,28 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
   auto key = std::to_string(address);
 
   try {
-    if (Find(key)) {
-      result->Error("CONNECTION_ERROR", "Already connected to device");
-      co_return;
+    if (auto* existing = Find(key)) {
+      auto linked = false;
+      try {
+        linked = existing->device && existing->device.ConnectionStatus() ==
+                                         BluetoothConnectionStatus::Connected;
+      } catch (...) {
+      }
+      if (linked) {
+        result->Error("CONNECTION_ERROR", "Already connected to device");
+        co_return;
+      }
+      auto connecting = existing->state == ConnectionState::Connecting;
+      if (connecting) {
+        result->Error("CONNECTION_ERROR", "Already connecting to device");
+        co_return;
+      }
+      // The link dropped and left the entry behind; start again from scratch.
+      // The drop may not have reached Dart yet, so it is reported first.
+      if (existing->state != ConnectionState::Disconnected) {
+        PublishState(key, ConnectionState::Disconnected);
+      }
+      Close(key);
     }
 
     // Windows has no explicit connect. Resolving the device and holding a
