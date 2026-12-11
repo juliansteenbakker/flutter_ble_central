@@ -140,6 +140,36 @@ void main() {
     );
   });
 
+  test('runs overlapping operations one after another', () async {
+    final address = await pickAndConnect();
+
+    await Future.wait([
+      ble.writeCharacteristic(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        value: Uint8List.fromList([3]),
+      ),
+      ble.readCharacteristic(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+      ),
+      ble.readDescriptor(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        descriptorUuid: '2901',
+      ),
+      ble.setCharacteristicNotification(
+        address: address,
+        serviceUuid: 'ffe0',
+        characteristicUuid: 'ffe1',
+        enable: true,
+      ),
+    ]);
+  });
+
   test('keeps notifying after the services are discovered again', () async {
     final address = await pickAndConnect();
     await ble.setCharacteristicNotification(
