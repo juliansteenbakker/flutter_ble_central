@@ -561,8 +561,8 @@ class FlutterBleCentral {
 
   /// Read the RSSI of a connected device.
   ///
-  /// Android and Apple; Windows throws a [PlatformException] with code
-  /// `unsupported`.
+  /// Android and Apple; Windows and Linux throw a [PlatformException] with
+  /// code `unsupported`.
   ///
   /// [address] The device address
   /// Returns the RSSI value
