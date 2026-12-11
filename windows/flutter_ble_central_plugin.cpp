@@ -280,7 +280,15 @@ winrt::fire_and_forget FlutterBleCentralPlugin::InitializeAsync() {
   radio_looked_up_ = true;
   auto waiting = std::move(waiting_on_radio_);
   waiting_on_radio_.clear();
-  for (auto& work : waiting) work();
+  for (auto& work : waiting) {
+    // Each on its own: this runs in a fire_and_forget, where an exception
+    // would end the process, and one failure must not skip the rest.
+    try {
+      work();
+    }
+    catch (...) {
+    }
+  }
 }
 
 void FlutterBleCentralPlugin::WhenRadioReady(std::function<void()> work) {
@@ -402,11 +410,11 @@ void FlutterBleCentralPlugin::HandleMethodCall(
 void FlutterBleCentralPlugin::StartScan(
     const flutter::EncodableValue& arguments,
     flutter::MethodResult<flutter::EncodableValue>& result) {
-  if (!bluetoothRadio || bluetoothRadio.State() == RadioState::Disabled) {
-    result.Error("unsupported", "Bluetooth adapter not available");
-    return;
-  }
   try {
+    if (!bluetoothRadio || bluetoothRadio.State() == RadioState::Disabled) {
+      result.Error("unsupported", "Bluetooth adapter not available");
+      return;
+    }
     scan_service_uuids_.clear();
     if (const auto* map = std::get_if<flutter::EncodableMap>(&arguments)) {
       auto entry = map->find(flutter::EncodableValue("serviceUuids"));
