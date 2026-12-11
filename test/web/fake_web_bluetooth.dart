@@ -78,6 +78,9 @@ class FakeDevice {
   bool _connected = false;
   bool _busy = false;
 
+  /// Whether listing the characteristics fails.
+  bool failsDiscovery = false;
+
   late final JSObject js = createJSInteropWrapper(this);
   late final JSObject _server = createJSInteropWrapper(_Server(this));
   late final _Characteristic _echo = _Characteristic(this);
@@ -145,8 +148,12 @@ class _Service {
 
   bool get isPrimary => true;
 
-  JSPromise<JSArray<JSObject>> getCharacteristics() =>
-      Future.value([_device._echo.js].toJS).toJS;
+  JSPromise<JSArray<JSObject>> getCharacteristics() {
+    if (_device.failsDiscovery) {
+      return _reject(DOMException('GATT operation failed.', 'NetworkError'));
+    }
+    return Future.value([_device._echo.js].toJS).toJS;
+  }
 }
 
 @JSExport()
@@ -239,7 +246,7 @@ class _Descriptor {
 }
 
 @JS('Promise.reject')
-external JSPromise<JSObject> _reject(JSAny reason);
+external JSPromise<T> _reject<T extends JSAny?>(JSAny reason);
 
 /// The value of [property] of [object], for checking picker options.
 T? optionOf<T extends JSAny?>(JSObject object, String property) =>
