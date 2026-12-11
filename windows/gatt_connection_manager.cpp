@@ -290,6 +290,13 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
                                                       MethodResult result) {
   auto lifetime = alive_;
   auto key = std::to_string(address);
+  // Set where the pending entry is made. A failure tears down only that entry,
+  // since a disconnect and a newer connect may have replaced it meanwhile.
+  uint32_t token = 0;
+  auto close_ours = [this, &key, &token] {
+    auto* connection = Find(key);
+    if (token != 0 && connection && connection->token == token) Close(key);
+  };
 
   try {
     if (Find(key)) {
@@ -299,7 +306,7 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
 
     // Recorded before the first wait, so a disconnect in the meantime has an
     // attempt to cancel, and getConnectionState can see it.
-    auto token = ++next_token_;
+    token = ++next_token_;
     connections_[key].token = token;
     connections_[key].pending = true;
     auto cancelled = [this, &key, token] {
@@ -391,10 +398,10 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
       PublishState(key, ConnectionState::Connected);
     }
   } catch (const winrt::hresult_error& error) {
-    Close(key);
+    close_ours();
     result->Error("CONNECTION_ERROR", winrt::to_string(error.message()));
   } catch (...) {
-    Close(key);
+    close_ours();
     result->Error("CONNECTION_ERROR", "Failed to connect");
   }
 }
