@@ -35,6 +35,10 @@ namespace flutter_ble_central {
 
 namespace {
 
+// Android's ScanCallback.SCAN_FAILED_INTERNAL_ERROR, the code onScanError
+// carries when the radio ends a scan by itself.
+constexpr int kScanFailedInternalError = 3;
+
 // The value Dart sent under `key`, or nothing when it is absent or the wrong
 // type. A wrong type reads as absent, the way the Android side treats it.
 std::optional<std::string> ReadString(const EncodableMap& arguments,
@@ -136,7 +140,7 @@ auto event_scan_result =
       });
   event_state_changed->SetStreamHandler(std::move(state_handler));
 
-  // The three connection streams are all the same shape: park the sink on the
+  // These streams are all the same shape: park the sink on the
   // plugin, and drop it again on cancel.
   auto connection_stream = [&registrar](const char* name,
                                         std::unique_ptr<flutter::EventSink<>>* sink) {
@@ -169,6 +173,9 @@ auto event_scan_result =
   auto event_mtu_changed =
       connection_stream("dev.steenbakker.flutter_ble_central/mtu_changed",
                         &plugin->mtu_changed_sink_);
+  auto event_scan_error =
+      connection_stream("dev.steenbakker.flutter_ble_central/scan_error",
+                        &plugin->scan_error_sink_);
 
   registrar->AddPlugin(std::move(plugin));
 }
@@ -415,6 +422,12 @@ void FlutterBleCentralPlugin::StartScan(
       result.Error("unsupported", "Bluetooth adapter not available");
       return;
     }
+    // A watcher started with the radio off aborts at once and reports
+    // nothing.
+    if (bluetoothRadio.State() != RadioState::On) {
+      result.Error("bluetooth_off", "Bluetooth is turned off");
+      return;
+    }
     scan_service_uuids_.clear();
     if (const auto* map = std::get_if<flutter::EncodableMap>(&arguments)) {
       auto entry = map->find(flutter::EncodableValue("serviceUuids"));
@@ -443,7 +456,13 @@ void FlutterBleCentralPlugin::StartScan(
       bluetoothLEWatcher = BluetoothLEAdvertisementWatcher();
       bluetoothLEWatcher.ScanningMode(BluetoothLEScanningMode::Active);
       bluetoothLEWatcherReceivedToken = bluetoothLEWatcher.Received({ this, &FlutterBleCentralPlugin::BluetoothLEWatcher_Received });
-      bluetoothLEWatcherStoppedToken = bluetoothLEWatcher.Stopped({ this, &FlutterBleCentralPlugin::BluetoothLEWatcher_Stopped });
+      bluetoothLEWatcherStoppedToken = bluetoothLEWatcher.Stopped(
+          [this, alive = alive_, ui_thread = ui_thread_](
+              BluetoothLEAdvertisementWatcher const& sender,
+              BluetoothLEAdvertisementWatcherStoppedEventArgs const& args) {
+            if (!*alive) return;
+            BluetoothLEWatcher_Stopped(alive, ui_thread, sender, args);
+          });
     }
     auto status = bluetoothLEWatcher.Status();
     if (status != BluetoothLEAdvertisementWatcherStatus::Started) {
@@ -620,11 +639,38 @@ std::vector<uint8_t> parseManufacturerData(BluetoothLEAdvertisement advertisemen
   }
 }
 
-void FlutterBleCentralPlugin::BluetoothLEWatcher_Stopped(
+winrt::fire_and_forget FlutterBleCentralPlugin::BluetoothLEWatcher_Stopped(
+    std::shared_ptr<std::atomic_bool> alive, winrt::apartment_context ui_thread,
     BluetoothLEAdvertisementWatcher sender,
     BluetoothLEAdvertisementWatcherStoppedEventArgs args) {
-    // OutputDebugString((L"Stopped ".c_str());
-    // Currently unused, but exception-safe
+  try {
+    // stop() ends a scan with Success; anything else is the radio ending it,
+    // Bluetooth turning off for one.
+    if (args.Error() == BluetoothError::Success) co_return;
+
+    co_await ui_thread;
+    if (!*alive) co_return;
+    // A watcher that stop() already let go of, or that a later start() got
+    // going again before this ran.
+    if (sender != bluetoothLEWatcher) co_return;
+    if (sender.Status() == BluetoothLEAdvertisementWatcherStatus::Started) {
+      co_return;
+    }
+
+    bluetoothLEWatcher.Received(bluetoothLEWatcherReceivedToken);
+    bluetoothLEWatcher.Stopped(bluetoothLEWatcherStoppedToken);
+    bluetoothLEWatcherReceivedToken = {};
+    bluetoothLEWatcherStoppedToken = {};
+    bluetoothLEWatcher = nullptr;
+    scan_service_uuids_.clear();
+    seen_peripherals_.clear();
+    if (scan_error_sink_) {
+      scan_error_sink_->Success(flutter::EncodableValue(kScanFailedInternalError));
+    }
+  }
+  catch (...) {
+    // An exception leaving here would take the process with it.
+  }
 }
 
 winrt::fire_and_forget FlutterBleCentralPlugin::BluetoothLEWatcher_Received(
