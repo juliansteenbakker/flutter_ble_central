@@ -52,6 +52,9 @@ final class GattConnectionManager: NSObject {
         let characteristic: CBCharacteristic
         let value: Data
         let result: FlutterResult
+        /// Set for a write with response queued behind writes without response,
+        /// so it goes out in the order it was made.
+        let key: OperationKey?
     }
 
     /// What is known about one peripheral this plugin is holding open.
@@ -70,6 +73,9 @@ final class GattConnectionManager: NSObject {
         /// Writes without response held back while Core Bluetooth's buffer for
         /// them is full, oldest first.
         var parkedWrites: [ParkedWrite] = []
+        /// How many parked writes went out, so a stall check sees progress.
+        var sentWrites = 0
+        var stallCheck: DispatchWorkItem?
 
         init(peripheral: CBPeripheral) {
             self.peripheral = peripheral
@@ -232,10 +238,7 @@ final class GattConnectionManager: NSObject {
             fail(result, "RSSI_ERROR", message)
         }
         if let connection = connections[identifier] {
-            for write in connection.parkedWrites {
-                fail(write.result, "WRITE_ERROR", message)
-            }
-            connection.parkedWrites = []
+            failParkedWrites(connection, message)
         }
         if let connection = connections[identifier],
            let result = connection.discoveryResult {
@@ -394,6 +397,8 @@ final class GattConnectionManager: NSObject {
                           "A discovery is already running for this device")
                 return
             }
+            // The parked writes hold characteristics this discovery replaces.
+            self.failParkedWrites(connection, "Services are being rediscovered")
             connection.discoveryResult = result
             connection.pendingDiscovery = 0
             connection.services = []
@@ -522,13 +527,21 @@ final class GattConnectionManager: NSObject {
                     return
                 }
                 connection.parkedWrites.append(ParkedWrite(
-                    characteristic: characteristic, value: value, result: result
+                    characteristic: characteristic, value: value, result: result,
+                    key: nil
                 ))
                 self.sendParkedWrites(connection)
                 return
             }
 
             let key = OperationKey(identifier, serviceUuid, characteristicUuid)
+            if !connection.parkedWrites.isEmpty {
+                connection.parkedWrites.append(ParkedWrite(
+                    characteristic: characteristic, value: value, result: result,
+                    key: key
+                ))
+                return
+            }
             self.writeResults[key] = result
             connection.peripheral.writeValue(
                 value, for: characteristic, type: .withResponse
@@ -572,13 +585,52 @@ final class GattConnectionManager: NSObject {
     /// reports nothing back for one of these.
     private func sendParkedWrites(_ connection: Connection) {
         while let write = connection.parkedWrites.first,
-              connection.peripheral.canSendWriteWithoutResponse {
-            connection.parkedWrites.removeFirst()
+              write.key != nil || connection.peripheral.canSendWriteWithoutResponse {
+            sendFirstParkedWrite(connection)
+        }
+        guard !connection.parkedWrites.isEmpty, connection.stallCheck == nil else {
+            return
+        }
+
+        // Some iOS and macOS versions never report that there is room again.
+        // If nothing moved for a while the oldest goes out anyway, as it did
+        // before flow control was respected, and Core Bluetooth may drop it.
+        let sent = connection.sentWrites
+        let check = DispatchWorkItem { [weak self, weak connection] in
+            guard let self = self, let connection = connection else { return }
+            connection.stallCheck = nil
+            if connection.sentWrites == sent, !connection.parkedWrites.isEmpty {
+                self.sendFirstParkedWrite(connection)
+            }
+            self.sendParkedWrites(connection)
+        }
+        connection.stallCheck = check
+        queue.asyncAfter(deadline: .now() + .milliseconds(200), execute: check)
+    }
+
+    private func sendFirstParkedWrite(_ connection: Connection) {
+        let write = connection.parkedWrites.removeFirst()
+        connection.sentWrites += 1
+        if let key = write.key {
+            writeResults[key] = write.result
+            connection.peripheral.writeValue(
+                write.value, for: write.characteristic, type: .withResponse
+            )
+        } else {
             connection.peripheral.writeValue(
                 write.value, for: write.characteristic, type: .withoutResponse
             )
             reply(write.result, nil)
         }
+    }
+
+    private func failParkedWrites(_ connection: Connection, _ message: String) {
+        connection.stallCheck?.cancel()
+        connection.stallCheck = nil
+        for write in connection.parkedWrites {
+            fail(write.result, "WRITE_ERROR", message)
+        }
+        connection.parkedWrites = []
     }
 
     // MARK: - Descriptors
