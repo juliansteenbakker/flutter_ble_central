@@ -48,6 +48,30 @@ void main() {
     expect(await ble.hasPermission(), CentralBluetoothState.granted);
   });
 
+  test('reports the state to a listener that asks nothing', () async {
+    expect(
+      await ble.onCentralStateChanged.first.timeout(const Duration(seconds: 5)),
+      CentralState.idle,
+    );
+  });
+
+  test('tries BlueZ again after it was not there', () async {
+    final late = await MockBlueZ.start([_address], running: false);
+    final linux = FlutterBleCentralLinux(bus: late.connect());
+    addTearDown(() async {
+      await linux.close();
+      await late.close();
+    });
+
+    expect(
+      await linux.events('ble_state_changed').first,
+      CentralState.unknown.index,
+    );
+    expect(await linux.invokeMethod<bool>('isSupported'), isFalse);
+    await late.run();
+    expect(await linux.invokeMethod<bool>('isSupported'), isTrue);
+  });
+
   test('scans for peripherals with a service', () async {
     final result = ble.onScanResult.first;
     expect(

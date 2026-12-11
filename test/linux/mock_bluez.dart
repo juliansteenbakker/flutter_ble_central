@@ -24,20 +24,30 @@ const echoDescriptor = '00002901-0000-1000-8000-00805f9b34fb';
 class MockBlueZ {
   MockBlueZ._(this._server, this._address, this._client);
 
-  /// Starts the mock; connect to it with [connect].
-  static Future<MockBlueZ> start(List<String> peripherals) async {
+  /// Starts the mock; connect to it with [connect]. Unless [running], the
+  /// bus has no BlueZ on it until [run].
+  static Future<MockBlueZ> start(
+    List<String> peripherals, {
+    bool running = true,
+  }) async {
     final server = DBusServer();
     final address = await server.listenAddress(
       DBusAddress.unix(dir: Directory.systemTemp),
     );
     final client = DBusClient(address);
     final mock = MockBlueZ._(server, address, client);
-    await client.requestName('org.bluez');
-    await client.registerObject(
+    mock._adapter = _Adapter(mock, peripherals);
+    if (running) await mock.run();
+    return mock;
+  }
+
+  /// Puts BlueZ on the bus.
+  Future<void> run() async {
+    await _client.requestName('org.bluez');
+    await _client.registerObject(
       DBusObject(DBusObjectPath('/'), isObjectManager: true),
     );
-    await client.registerObject(mock._adapter = _Adapter(mock, peripherals));
-    return mock;
+    await _client.registerObject(_adapter);
   }
 
   final DBusServer _server;
