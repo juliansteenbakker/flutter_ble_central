@@ -40,6 +40,8 @@ class GattConnectionManager(
         private const val TAG = "GattConnectionManager"
         private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
         private const val OPERATION_TIMEOUT_MS = 10000L // 10 seconds
+        // ATT gives a request 30 seconds before the link is dropped
+        private const val CALLBACK_TIMEOUT_MS = 30000L
 
         /**
          * Convert GATT status code to human-readable error message
@@ -243,20 +245,22 @@ class GattConnectionManager(
     }
 
     /**
-     * Drops everything held for a connection that is gone.
+     * Drops everything held for a connection that is gone, failing the calls
+     * still waiting on it since their callbacks will not come anymore.
      */
     private fun forget(address: String) {
         failOperations(address)
         gattConnections.remove(address)
         discoveredServices.remove(address)
-        serviceDiscoveryCallbacks.remove(address)
-        // Remove all characteristic and descriptor callbacks for this address (efficient pattern)
+        // Reads are failed with the operation queue.
         characteristicReadCallbacks.entries.removeIf { it.key.startsWith("$address:") }
         descriptorReadCallbacks.entries.removeIf { it.key.startsWith("$address:") }
-        rssiCallbacks.remove(address)
-        mtuCallbacks.remove(address)
-        phyReadCallbacks.remove(address)
-        reliableWriteCallbacks.remove(address)
+        val reason = "Device disconnected"
+        serviceDiscoveryCallbacks.remove(address)?.second?.invoke(reason)
+        rssiCallbacks.remove(address)?.second?.invoke(reason)
+        mtuCallbacks.remove(address)?.second?.invoke(reason)
+        phyReadCallbacks.remove(address)?.second?.invoke(reason)
+        reliableWriteCallbacks.remove(address)?.second?.invoke(reason)
         connectionTimeouts[address]?.let { handler.removeCallbacks(it) }
         connectionTimeouts.remove(address)
     }
@@ -296,7 +300,7 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        serviceDiscoveryCallbacks[address] = Pair(onComplete, onError)
+        if (!awaitCallback(serviceDiscoveryCallbacks, address, Pair(onComplete, onError), "Service discovery")) return
 
         // Trigger discovery
         if (!gatt.discoverServices()) {
@@ -576,7 +580,7 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        rssiCallbacks[address] = Pair(onComplete, onError)
+        if (!awaitCallback(rssiCallbacks, address, Pair(onComplete, onError), "RSSI read")) return
 
         if (!gatt.readRemoteRssi()) {
             rssiCallbacks.remove(address)
@@ -597,7 +601,7 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        mtuCallbacks[address] = Pair(onComplete, onError)
+        if (!awaitCallback(mtuCallbacks, address, Pair(onComplete, onError), "MTU request")) return
 
         if (!gatt.requestMtu(mtu)) {
             mtuCallbacks.remove(address)
@@ -870,6 +874,27 @@ class GattConnectionManager(
         )
     }
 
+    /**
+     * Stores the callbacks of a call that waits on a GATT callback. A second call
+     * while one is waiting is rejected, and one whose callback never comes is
+     * failed after [CALLBACK_TIMEOUT_MS] so later calls are not blocked.
+     */
+    private fun <T> awaitCallback(
+        callbacks: ConcurrentHashMap<String, Pair<T, (String) -> Unit>>,
+        address: String,
+        pending: Pair<T, (String) -> Unit>,
+        name: String
+    ): Boolean {
+        if (callbacks.putIfAbsent(address, pending) != null) {
+            pending.second("$name already in progress")
+            return false
+        }
+        handler.postDelayed({
+            if (callbacks.remove(address, pending)) pending.second("$name timed out")
+        }, CALLBACK_TIMEOUT_MS)
+        return true
+    }
+
     private fun enqueueOperation(operation: GattOperation) {
         synchronized(queueLock) {
             operationQueues.getOrPut(operation.address) { LinkedList() }.add(operation)
@@ -1110,7 +1135,7 @@ class GattConnectionManager(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             // Store callbacks for later invocation
-            phyReadCallbacks[address] = Pair(onComplete, onError)
+            if (!awaitCallback(phyReadCallbacks, address, Pair(onComplete, onError), "PHY read")) return
             gatt.readPhy()
             // Result will be delivered via onPhyRead callback
         } else {
@@ -1149,7 +1174,7 @@ class GattConnectionManager(
         }
 
         // Store callbacks for later invocation
-        reliableWriteCallbacks[address] = Pair(onComplete, onError)
+        if (!awaitCallback(reliableWriteCallbacks, address, Pair(onComplete, onError), "Reliable write")) return
 
         if (!gatt.executeReliableWrite()) {
             reliableWriteCallbacks.remove(address)
