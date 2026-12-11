@@ -367,6 +367,10 @@ class FlutterBleCentralPlugin :
       safeResult(result) {
         result.success(CentralBluetoothState.TurnedOff.ordinal)
       }
+    } catch (e: IllegalArgumentException) {
+      safeResult(result) {
+        result.error("INVALID_ARGUMENTS", e.message, null)
+      }
     } catch (e: Exception) {
       safeResult(result) {
         result.error("startScan", e.message, null)
