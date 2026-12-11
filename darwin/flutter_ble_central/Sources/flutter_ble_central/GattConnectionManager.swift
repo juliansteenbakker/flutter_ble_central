@@ -708,9 +708,9 @@ final class GattConnectionManager: NSObject {
         connections.removeAll()
     }
 
-    // Nothing tears the connections down by hand. Unlike WinRT, Core Bluetooth
-    // drops what a central manager holds when the manager itself goes away, and
-    // this one lives as long as the plugin does.
+    // No deinit teardown is needed. Unlike WinRT, Core Bluetooth drops what a
+    // central manager holds when the manager itself goes away, and this one
+    // lives as long as the plugin does.
 }
 
 // MARK: - CBPeripheralDelegate
