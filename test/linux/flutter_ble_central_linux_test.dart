@@ -173,6 +173,7 @@ void main() {
       ),
       fails('READ_ERROR'),
     );
+    await expectLater(ble.readRssi(_address), fails('RSSI_ERROR'));
 
     await connected();
     await expectLater(

@@ -138,7 +138,7 @@ class FlutterBleCentralLinux extends BleCentralPlatform {
       case 'requestMtu':
         result = await _peripheral(address(), 'MTU_ERROR').mtu();
       case 'readRssi':
-        result = _peripheral(address()).device.rssi;
+        result = _peripheral(address(), 'RSSI_ERROR').device.rssi;
       case 'createBond':
         await _createBond(address());
         result = null;
