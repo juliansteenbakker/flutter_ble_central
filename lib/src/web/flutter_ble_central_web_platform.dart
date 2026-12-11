@@ -145,23 +145,18 @@ class BleCentralWebPlatform extends BleCentralPlatform {
     ];
     final namePrefix = args['namePrefix'] as String?;
     final acceptAll = args['acceptAllDevices'] as bool? ?? false;
+    final usable = {...services, ...optional}.map((s) => s.toJS).toList().toJS;
+    // A device matches when it passes any one filter, but all of a filter.
     final options = acceptAll
-        ? RequestDeviceOptions(
-            acceptAllDevices: true,
-            optionalServices:
-                [...services, ...optional].map((s) => s.toJS).toList().toJS,
-          )
+        ? RequestDeviceOptions(acceptAllDevices: true, optionalServices: usable)
         : RequestDeviceOptions(
             filters: [
-              if (services.isNotEmpty)
-                BluetoothLEScanFilter(
-                  services: services.map((s) => s.toJS).toList().toJS,
-                  namePrefix: namePrefix,
-                ),
-              if (services.isEmpty && namePrefix != null)
+              for (final service in services)
+                BluetoothLEScanFilter(services: [service.toJS].toJS),
+              if (namePrefix != null)
                 BluetoothLEScanFilter(namePrefix: namePrefix),
             ].toJS,
-            optionalServices: optional.map((s) => s.toJS).toList().toJS,
+            optionalServices: usable,
           );
 
     final BluetoothDevice picked;
@@ -278,7 +273,9 @@ class _Device {
       if (_isNotFound(e)) return [];
       throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
     }
-    _clear();
+    // Collected apart, so a failure leaves the previous discovery in place.
+    final found = <_Key, BluetoothRemoteGATTCharacteristic>{};
+    final foundDescriptors = <_Key, BluetoothRemoteGATTDescriptor>{};
     final result = <Object?>[];
     for (final service in services) {
       final characteristics = <Object?>[];
@@ -288,10 +285,10 @@ class _Device {
           characteristic: characteristic.uuid,
           descriptor: null,
         );
-        _characteristics.putIfAbsent(key, () => characteristic);
+        found.putIfAbsent(key, () => characteristic);
         final descriptors = <Object?>[];
         for (final descriptor in await _all(characteristic.getDescriptors())) {
-          _descriptors.putIfAbsent(
+          foundDescriptors.putIfAbsent(
             (
               service: service.uuid,
               characteristic: characteristic.uuid,
@@ -327,6 +324,17 @@ class _Device {
         'isPrimary': service.isPrimary,
         'characteristics': characteristics,
       });
+    }
+    // Notifications stay started, so their listeners move to the new objects.
+    final listening = Map.of(_listeners);
+    _clear();
+    _characteristics.addAll(found);
+    _descriptors.addAll(foundDescriptors);
+    for (final MapEntry(:key, value: listener) in listening.entries) {
+      final characteristic = _characteristics[key];
+      if (characteristic == null) continue;
+      characteristic.addEventListener('characteristicvaluechanged', listener);
+      _listeners[key] = listener;
     }
     return result;
   }
@@ -403,7 +411,7 @@ class _Device {
       }
       if (!_listeners.containsKey(plain)) {
         final listener = ((Event _) {
-          final value = characteristic.value;
+          final value = _characteristics[plain]?.value;
           if (value == null) return;
           _owner._publish('characteristic_value', {
             'address': address,
