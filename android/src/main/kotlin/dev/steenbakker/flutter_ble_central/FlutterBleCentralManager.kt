@@ -275,7 +275,30 @@ class FlutterBleCentralManager(context: Context) {
     callbacks.forEach { it(state) }
   }
 
+  /** Set once the enable dialog's callers were answered without it. */
+  private var enableDialogAnswered = false
+
   fun hasPendingEnableRequest(): Boolean = bluetoothEnabledCallbacks.isNotEmpty()
+
+  /**
+   * Answers the callers of an enable dialog that Bluetooth turning on some
+   * other way made pointless, and closes it.
+   */
+  fun finishEnableRequest(activity: Activity?) {
+    // The closed dialog still reports, late, and that answer belongs to no one.
+    enableDialogAnswered = true
+    activity?.finishActivity(REQUEST_ENABLE_BT)
+    completeEnableRequest(true)
+  }
+
+  /** The enable dialog's own answer, unless its callers were answered already. */
+  fun onEnableDialogResult(enabled: Boolean) {
+    if (enableDialogAnswered) {
+      enableDialogAnswered = false
+      return
+    }
+    completeEnableRequest(enabled)
+  }
 
   /** Answer every caller waiting on the enable Bluetooth dialog. */
   fun completeEnableRequest(enabled: Boolean) {

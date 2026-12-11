@@ -718,8 +718,7 @@ class FlutterBleCentralPlugin :
         // Turned on some other way, such as from quick settings, the enable
         // dialog would otherwise stay up and keep its callers waiting.
         if (flutterBleCentralManager?.hasPendingEnableRequest() == true) {
-          activityBinding?.activity?.finishActivity(REQUEST_ENABLE_BT)
-          flutterBleCentralManager?.completeEnableRequest(true)
+          flutterBleCentralManager?.finishEnableRequest(activityBinding?.activity)
         }
         val hasPermissions = context?.let {
           flutterBleCentralManager?.hasRequiredPermissions(it)
@@ -1568,7 +1567,7 @@ class FlutterBleCentralPlugin :
     data: Intent?
   ): Boolean {
     if (requestCode == REQUEST_ENABLE_BT) {
-      flutterBleCentralManager?.completeEnableRequest(resultCode == Activity.RESULT_OK)
+      flutterBleCentralManager?.onEnableDialogResult(resultCode == Activity.RESULT_OK)
     }
     return true
   }
