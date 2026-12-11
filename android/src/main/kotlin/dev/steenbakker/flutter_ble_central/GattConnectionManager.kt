@@ -17,6 +17,7 @@ import dev.steenbakker.flutter_ble_central.handlers.ConnectionStateHandler
 import dev.steenbakker.flutter_ble_central.handlers.CharacteristicValueHandler
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages GATT connections for multiple BLE devices.
@@ -116,6 +117,9 @@ class GattConnectionManager(
         }
     }
 
+    /** Thrown by an operation that could not start, with the reason to report. */
+    private class OperationFailed(message: String) : Exception(message)
+
     private enum class GattCallback { CHARACTERISTIC_READ, CHARACTERISTIC_WRITE, DESCRIPTOR_READ, DESCRIPTOR_WRITE }
 
     /**
@@ -137,23 +141,23 @@ class GattConnectionManager(
 
     /**
      * Connect to a BLE device
+     *
+     * Returns why the connection could not be started, or null once it has.
      */
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun connect(
         context: Context,
         address: String,
         autoConnect: Boolean,
-        timeout: Int,
-        onError: ((String) -> Unit)? = null
-    ) {
+        timeout: Int
+    ): String? {
         try {
             val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
             val adapter = bluetoothManager.adapter
             val device = adapter.getRemoteDevice(address)
 
             if (gattConnections.containsKey(address)) {
-                onError?.invoke("Already connected to device")
-                return
+                return "Already connected to device"
             }
 
             val gattCallback = createGattCallback(address)
@@ -169,15 +173,15 @@ class GattConnectionManager(
                     if (gattConnections.containsKey(address) &&
                         getConnectionState(address) != BluetoothProfile.STATE_CONNECTED) {
                         disconnect(address)
-                        onError?.invoke("Connection timeout")
                     }
                 }
                 connectionTimeouts[address] = timeoutRunnable
                 handler.postDelayed(timeoutRunnable, (timeout * 1000).toLong())
             }
+            return null
         } catch (e: Exception) {
             Log.e(TAG, "Error connecting to device: ${e.message}")
-            onError?.invoke(e.message ?: "Connection error")
+            return e.message ?: "Connection error"
         }
     }
 
@@ -301,6 +305,9 @@ class GattConnectionManager(
         // for: a short uuid comes back expanded to its 128 bit form, and a key
         // built from the short one would never be found again.
         val key = "$address:${characteristic.service.uuid}:${characteristic.uuid}"
+        // A failed read is answered by both the callback and the queue, and a
+        // queued one by the queue only, so whichever comes first answers it.
+        val callbacks = answerOnce(onComplete, onError)
 
         enqueueOperation(GattOperation(
             address = address,
@@ -308,13 +315,13 @@ class GattConnectionManager(
             target = target(characteristic),
             operation = {
                 // Store callbacks before initiating read
-                characteristicReadCallbacks[key] = Pair(onComplete, onError)
+                characteristicReadCallbacks[key] = callbacks
                 gattConnections[address]?.readCharacteristic(characteristic) ?: false
             },
             onSuccess = null, // Handled in callback
             onError = {
-                characteristicReadCallbacks.remove(key)
-                onError(it)
+                characteristicReadCallbacks.remove(key, callbacks)
+                callbacks.second(it)
             }
         ))
     }
@@ -420,23 +427,16 @@ class GattConnectionManager(
             target = "${target(characteristic)}:$CCCD_UUID",
             operation = {
                 val gatt = gattConnections[address]
-                if (gatt == null) {
-                    onError("Device not connected")
-                    return@GattOperation false
-                }
+                    ?: throw OperationFailed("Device not connected")
 
                 // Enable local notifications
                 if (!gatt.setCharacteristicNotification(characteristic, enable)) {
-                    onError("Failed to set characteristic notification")
-                    return@GattOperation false
+                    throw OperationFailed("Failed to set characteristic notification")
                 }
 
                 // Write to CCCD descriptor
                 val descriptor = characteristic.getDescriptor(UUID.fromString(CCCD_UUID))
-                if (descriptor == null) {
-                    onError("CCCD descriptor not found")
-                    return@GattOperation false
-                }
+                    ?: throw OperationFailed("CCCD descriptor not found")
 
                 val value = if (enable) {
                     if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) {
@@ -483,6 +483,7 @@ class GattConnectionManager(
         // Keyed the same way as a characteristic read, and for the same reason.
         val key = "$address:${descriptor.characteristic.service.uuid}:" +
             "${descriptor.characteristic.uuid}:${descriptor.uuid}"
+        val callbacks = answerOnce(onComplete, onError)
 
         enqueueOperation(GattOperation(
             address = address,
@@ -490,13 +491,13 @@ class GattConnectionManager(
             target = target(descriptor),
             operation = {
                 // Store callbacks before initiating read
-                descriptorReadCallbacks[key] = Pair(onComplete, onError)
+                descriptorReadCallbacks[key] = callbacks
                 gattConnections[address]?.readDescriptor(descriptor) ?: false
             },
             onSuccess = null, // Handled in callback
             onError = {
-                descriptorReadCallbacks.remove(key)
-                onError(it)
+                descriptorReadCallbacks.remove(key, callbacks)
+                callbacks.second(it)
             }
         ))
     }
@@ -520,18 +521,14 @@ class GattConnectionManager(
             target = "${parseUuid(serviceUuid)}:${parseUuid(characteristicUuid)}:${parseUuid(descriptorUuid)}",
             operation = {
                 val descriptor = getDescriptor(address, serviceUuid, characteristicUuid, descriptorUuid)
-                if (descriptor == null) {
-                    onError("Descriptor not found")
-                    false
+                    ?: throw OperationFailed("Descriptor not found")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gattConnections[address]?.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
                 } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gattConnections[address]?.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
-                    } else {
-                        @Suppress("DEPRECATION")
-                        descriptor.value = value
-                        @Suppress("DEPRECATION")
-                        gattConnections[address]?.writeDescriptor(descriptor) ?: false
-                    }
+                    @Suppress("DEPRECATION")
+                    descriptor.value = value
+                    @Suppress("DEPRECATION")
+                    gattConnections[address]?.writeDescriptor(descriptor) ?: false
                 }
             },
             onSuccess = onComplete,
@@ -833,6 +830,18 @@ class GattConnectionManager(
         }
     }
 
+    /** Wraps a read's callbacks so only the first of them is called. */
+    private fun answerOnce(
+        onComplete: (ByteArray) -> Unit,
+        onError: (String) -> Unit
+    ): Pair<(ByteArray) -> Unit, (String) -> Unit> {
+        val answered = AtomicBoolean(false)
+        return Pair(
+            { value -> if (answered.compareAndSet(false, true)) onComplete(value) },
+            { error -> if (answered.compareAndSet(false, true)) onError(error) }
+        )
+    }
+
     private fun enqueueOperation(operation: GattOperation) {
         synchronized(queueLock) {
             operationQueues.getOrPut(operation.address) { LinkedList() }.add(operation)
@@ -861,15 +870,19 @@ class GattConnectionManager(
         operation.timeout = timeoutRunnable
         handler.postDelayed(timeoutRunnable, OPERATION_TIMEOUT_MS)
 
+        var error = "Operation failed"
         val success = try {
             operation.operation()
+        } catch (e: OperationFailed) {
+            error = e.message ?: error
+            false
         } catch (e: Exception) {
             Log.e(TAG, "Operation error: ${e.message}")
             false
         }
 
         if (!success && finishOperation(operation)) {
-            operation.onError?.invoke("Operation failed")
+            operation.onError?.invoke(error)
             executeNextOperation(address)
         }
     }
@@ -928,27 +941,31 @@ class GattConnectionManager(
      * Create a bond (pair) with a device
      */
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    fun createBond(address: String, onError: (String) -> Unit) {
+    fun createBond(address: String, onStarted: () -> Unit, onError: (String) -> Unit) {
         try {
             val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
             val adapter = bluetoothManager.adapter
             val device = adapter.getRemoteDevice(address)
 
             if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                onError("Device is already bonded")
+                // Nothing to wait for, so report the bond as the other platforms do.
+                onStarted()
+                bondStateHandler.publishBondState(address, BluetoothDevice.BOND_BONDED)
                 return
             }
 
             if (device.bondState == BluetoothDevice.BOND_BONDING) {
-                onError("Bonding is already in progress")
+                // Its outcome is published like that of a new one.
+                onStarted()
                 return
             }
 
-            val result = device.createBond()
-            if (!result) {
+            if (device.createBond()) {
+                // Result will be delivered via BroadcastReceiver
+                onStarted()
+            } else {
                 onError("Failed to start bonding process")
             }
-            // Result will be delivered via BroadcastReceiver
         } catch (e: Exception) {
             Log.e(TAG, "Error creating bond: ${e.message}")
             onError(e.message ?: "Bond creation error")
