@@ -715,6 +715,11 @@ class FlutterBleCentralPlugin :
       BluetoothAdapter.STATE_OFF -> CentralState.poweredOff
       BluetoothAdapter.STATE_TURNING_OFF -> CentralState.poweredOff
       BluetoothAdapter.STATE_ON -> {
+        // Turned on some other way, such as from quick settings, the enable
+        // dialog would otherwise stay up and keep its callers waiting.
+        if (flutterBleCentralManager?.hasPendingEnableRequest() == true) {
+          flutterBleCentralManager?.finishEnableRequest(activityBinding?.activity)
+        }
         val hasPermissions = context?.let {
           flutterBleCentralManager?.hasRequiredPermissions(it)
         } ?: false
@@ -1562,7 +1567,7 @@ class FlutterBleCentralPlugin :
     data: Intent?
   ): Boolean {
     if (requestCode == REQUEST_ENABLE_BT) {
-      flutterBleCentralManager?.completeEnableRequest(resultCode == Activity.RESULT_OK)
+      flutterBleCentralManager?.onEnableDialogResult(resultCode == Activity.RESULT_OK)
     }
     return true
   }
