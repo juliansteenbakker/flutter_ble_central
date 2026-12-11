@@ -1185,6 +1185,7 @@ class _InteropHarnessAppState extends State<InteropHarnessApp> {
       await _check('reconnect.$cycle', () async {
         final detail = await _openLink(address);
         await _closeLink(address);
+        await Future<void>.delayed(linkReleaseDelay);
         return detail;
       }, timeout: linkTimeout);
     }
