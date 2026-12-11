@@ -1,5 +1,7 @@
 #include "gatt_connection_manager.h"
 
+#include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
+
 #include <array>
 #include <optional>
 #include <sstream>
@@ -349,9 +351,44 @@ winrt::fire_and_forget GattConnectionManager::Connect(uint64_t address,
     // Windows has no explicit connect. Resolving the device and holding a
     // session open with MaintainConnection is what brings the link up, and the
     // radio reports it through ConnectionStatusChanged.
-    auto device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
-    co_await ui_thread;
-    if (!lifetime->load()) co_return;
+    //
+    // A random address Windows has not connected to before only resolves while
+    // the radio is hearing it advertise, and a caller has usually stopped its
+    // scan by now, as soon as it found the peripheral. Until the address
+    // resolves, a scan of this call's own keeps it heard.
+    struct Lookup {
+      Windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcher
+          watcher{nullptr};
+      void Stop() {
+        try {
+          if (watcher) watcher.Stop();
+        } catch (...) {
+        }
+        watcher = nullptr;
+      }
+      ~Lookup() { Stop(); }
+    } lookup;
+    BluetoothLEDevice device{nullptr};
+    for (int attempt = 1;; ++attempt) {
+      device = co_await BluetoothLEDevice::FromBluetoothAddressAsync(address);
+      co_await ui_thread;
+      if (!lifetime->load()) co_return;
+      if (device || cancelled() || attempt == 10) break;
+      if (!lookup.watcher) {
+        lookup.watcher = Windows::Devices::Bluetooth::Advertisement::
+            BluetoothLEAdvertisementWatcher();
+        lookup.watcher.ScanningMode(Windows::Devices::Bluetooth::Advertisement::
+                                        BluetoothLEScanningMode::Active);
+        // Windows will not start a watcher nobody listens to; what it hears
+        // matters only to the radio.
+        lookup.watcher.Received([](auto&&, auto&&) {});
+        lookup.watcher.Start();
+      }
+      co_await winrt::resume_after(std::chrono::seconds(1));
+      co_await ui_thread;
+      if (!lifetime->load()) co_return;
+    }
+    lookup.Stop();
 
     if (cancelled()) {
       if (device) device.Close();
