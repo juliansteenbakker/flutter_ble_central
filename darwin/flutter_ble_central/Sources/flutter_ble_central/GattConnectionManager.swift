@@ -70,6 +70,9 @@ final class GattConnectionManager: NSObject {
         var timeout: DispatchWorkItem?
         /// The last state published, so only changes are sent.
         var state: GattConnectionState = .disconnected
+        /// Set on a connect made while the previous link was still closing, so
+        /// that link's disconnect, which comes later, is not taken for this one's.
+        var awaitsOldDisconnect = false
         /// Writes without response held back while Core Bluetooth's buffer for
         /// them is full, oldest first.
         var parkedWrites: [ParkedWrite] = []
@@ -293,8 +296,14 @@ final class GattConnectionManager: NSObject {
                 // has to go with it or it would cancel the one taking over.
                 existing.timeout?.cancel()
             }
+            let closing = self.connections[identifier]?.state == .disconnecting
+            if let existing = self.connections[identifier], closing {
+                self.publishState(existing, .disconnected)
+                self.failOutstanding(identifier, "The peripheral disconnected")
+            }
 
             let connection = Connection(peripheral: peripheral)
+            connection.awaitsOldDisconnect = closing
             peripheral.delegate = self
             self.connections[identifier] = connection
 
@@ -802,6 +811,10 @@ final class GattConnectionManager: NSObject {
 
     func handleDidDisconnect(_ peripheral: CBPeripheral, error: Error?) {
         guard let connection = connections[peripheral.identifier] else { return }
+        if connection.awaitsOldDisconnect {
+            connection.awaitsOldDisconnect = false
+            return
+        }
         connection.timeout?.cancel()
         publishState(connection, .disconnected)
         failOutstanding(peripheral.identifier,
