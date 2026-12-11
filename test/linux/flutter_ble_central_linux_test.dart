@@ -68,6 +68,91 @@ void main() {
     expect(bluez.discovering, isFalse);
   });
 
+  group('shares discovery between a scan and a connect', () {
+    const missing = 'C0:FF:EE:00:00:99';
+    final notFound = throwsA(
+      isA<PlatformException>()
+          .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+    );
+
+    test('when the scan starts during the connect', () async {
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(await ble.start(), CentralBluetoothState.ready);
+      await connect;
+
+      expect(bluez.discovering, isTrue);
+      await ble.stop();
+      expect(bluez.discovering, isFalse);
+    });
+
+    test('when the connect starts during the scan', () async {
+      await ble.start();
+      await expectLater(ble.connect(address: missing, timeout: 1), notFound);
+
+      expect(bluez.discovering, isTrue);
+      await ble.stop();
+      expect(bluez.discovering, isFalse);
+    });
+
+    test('after the adapter ended it', () async {
+      await ble.start();
+      await bluez.interruptDiscovery();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(bluez.discovering, isTrue);
+      await connect;
+    });
+
+    test('after the adapter was turned off', () async {
+      await ble.start();
+      await bluez.powerCycle();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(bluez.discovering, isTrue);
+      await connect;
+    });
+
+    const other = '0000ffff-0000-1000-8000-00805f9b34fb';
+
+    test('when a filtered scan starts during the connect', () async {
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await ble.start(serviceUuids: [other]);
+      expect(bluez.filterUuids, isNull);
+      await connect;
+      expect(bluez.filterUuids, [other]);
+    });
+
+    test('while the scan looks for other services', () async {
+      final results = <ScanResult>[];
+      final subscription = ble.onScanResult.listen(results.add);
+      addTearDown(subscription.cancel);
+      await ble.start(serviceUuids: [other]);
+      expect(bluez.filterUuids, [other]);
+
+      await connected();
+      expect(bluez.filterUuids, [other]);
+      expect(results, isEmpty);
+    });
+  });
+
   test('connects to a peripheral it has not seen and discovers it', () async {
     final mtu = ble.onMtuChanged.first;
     await connected();

@@ -65,6 +65,25 @@ class MockBlueZ {
     return client;
   }
 
+  /// Ends discovery without being asked, as powering off does.
+  Future<void> interruptDiscovery() => _adapter._setDiscovering(false);
+
+  /// Turns the adapter off and on. Only Powered is reported, so the end of
+  /// discovery has to be told from that.
+  Future<void> powerCycle() async {
+    _adapter._discovering = false;
+    for (final powered in [false, true]) {
+      _adapter._powered = powered;
+      await _adapter.emitPropertiesChanged(
+        _adapterInterface,
+        changedProperties: {'Powered': DBusBoolean(powered)},
+      );
+    }
+  }
+
+  /// The services discovery is filtered on, if any.
+  List<String>? get filterUuids => _adapter._uuids;
+
   /// Drops the link to [address], as if the peripheral went away.
   Future<void> dropLink(String address) =>
       _adapter._devices[address]!._disconnect();
@@ -108,12 +127,14 @@ class _Adapter extends DBusObject {
   final List<String> _peripherals;
   final Map<String, _Device> _devices = {};
   bool _discovering = false;
+  bool _powered = true;
+  List<String>? _uuids;
 
   @override
   Map<String, Map<String, DBusValue>> get interfacesAndProperties => {
         _adapterInterface: {
           'Address': const DBusString('00:11:22:33:44:55'),
-          'Powered': const DBusBoolean(true),
+          'Powered': DBusBoolean(_powered),
           'Discovering': DBusBoolean(_discovering),
         },
       };
@@ -125,12 +146,18 @@ class _Adapter extends DBusObject {
     }
     switch (call.name) {
       case 'SetDiscoveryFilter':
+        _uuids = call.values[0]
+            .asStringVariantDict()['UUIDs']
+            ?.asStringArray()
+            .toList();
+        // A new filter applies to the discovery that is running.
+        if (_discovering) await _find();
         return DBusMethodSuccessResponse();
       case 'StartDiscovery':
         if (_discovering) {
           return DBusMethodErrorResponse('org.bluez.Error.InProgress');
         }
-        _discovering = true;
+        await _setDiscovering(true);
         final delay = _mock.discoveryDelay;
         if (delay == Duration.zero) {
           await _find();
@@ -142,7 +169,7 @@ class _Adapter extends DBusObject {
         if (!_discovering) {
           return DBusMethodErrorResponse('org.bluez.Error.Failed');
         }
-        _discovering = false;
+        await _setDiscovering(false);
         return DBusMethodSuccessResponse();
       case 'RemoveDevice':
         final path = call.values[0] as DBusObjectPath;
@@ -154,8 +181,12 @@ class _Adapter extends DBusObject {
     }
   }
 
+  /// Finds the peripherals that pass the filter; each has only the echo
+  /// service.
   Future<void> _find() async {
     if (!_discovering) return;
+    final uuids = _uuids;
+    if (uuids != null && !uuids.contains(echoService)) return;
     for (final address in _peripherals) {
       final known = _devices[address];
       if (known == null) {
@@ -168,6 +199,14 @@ class _Adapter extends DBusObject {
         );
       }
     }
+  }
+
+  Future<void> _setDiscovering(bool value) async {
+    _discovering = value;
+    await emitPropertiesChanged(
+      _adapterInterface,
+      changedProperties: {'Discovering': DBusBoolean(value)},
+    );
   }
 
   Future<void> _remove(_Device device) async {
