@@ -424,7 +424,7 @@ currently held.
 | --- | --- | --- |
 | `onScanResult` | `ScanResult` | all |
 | `onRawScanResult` | `dynamic`, straight from the platform | all |
-| `onScanError` | `int`, an Android `SCAN_FAILED_*` code | Android only, `null` elsewhere |
+| `onScanError` | `int`, an Android `SCAN_FAILED_*` code | Android and Windows, `null` elsewhere |
 | `onCentralStateChanged` | `CentralState` | all |
 | `onConnectionStateChanged` | `ConnectionStateChange` | all |
 | `onCharacteristicValueChanged` | `CharacteristicValue` | all |

@@ -48,6 +48,30 @@ void main() {
     expect(await ble.hasPermission(), CentralBluetoothState.granted);
   });
 
+  test('reports the state to a listener that asks nothing', () async {
+    expect(
+      await ble.onCentralStateChanged.first.timeout(const Duration(seconds: 5)),
+      CentralState.idle,
+    );
+  });
+
+  test('tries BlueZ again after it was not there', () async {
+    final late = await MockBlueZ.start([_address], running: false);
+    final linux = FlutterBleCentralLinux(bus: late.connect());
+    addTearDown(() async {
+      await linux.close();
+      await late.close();
+    });
+
+    expect(
+      await linux.events('ble_state_changed').first,
+      CentralState.unknown.index,
+    );
+    expect(await linux.invokeMethod<bool>('isSupported'), isFalse);
+    await late.run();
+    expect(await linux.invokeMethod<bool>('isSupported'), isTrue);
+  });
+
   test('scans for peripherals with a service', () async {
     final result = ble.onScanResult.first;
     expect(
@@ -66,6 +90,91 @@ void main() {
 
     await ble.stop();
     expect(bluez.discovering, isFalse);
+  });
+
+  group('shares discovery between a scan and a connect', () {
+    const missing = 'C0:FF:EE:00:00:99';
+    final notFound = throwsA(
+      isA<PlatformException>()
+          .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+    );
+
+    test('when the scan starts during the connect', () async {
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(await ble.start(), CentralBluetoothState.ready);
+      await connect;
+
+      expect(bluez.discovering, isTrue);
+      await ble.stop();
+      expect(bluez.discovering, isFalse);
+    });
+
+    test('when the connect starts during the scan', () async {
+      await ble.start();
+      await expectLater(ble.connect(address: missing, timeout: 1), notFound);
+
+      expect(bluez.discovering, isTrue);
+      await ble.stop();
+      expect(bluez.discovering, isFalse);
+    });
+
+    test('after the adapter ended it', () async {
+      await ble.start();
+      await bluez.interruptDiscovery();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(bluez.discovering, isTrue);
+      await connect;
+    });
+
+    test('after the adapter was turned off', () async {
+      await ble.start();
+      await bluez.powerCycle();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(bluez.discovering, isTrue);
+      await connect;
+    });
+
+    const other = '0000ffff-0000-1000-8000-00805f9b34fb';
+
+    test('when a filtered scan starts during the connect', () async {
+      final connect = expectLater(
+        ble.connect(address: missing, timeout: 1),
+        notFound,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await ble.start(serviceUuids: [other]);
+      expect(bluez.filterUuids, isNull);
+      await connect;
+      expect(bluez.filterUuids, [other]);
+    });
+
+    test('while the scan looks for other services', () async {
+      final results = <ScanResult>[];
+      final subscription = ble.onScanResult.listen(results.add);
+      addTearDown(subscription.cancel);
+      await ble.start(serviceUuids: [other]);
+      expect(bluez.filterUuids, [other]);
+
+      await connected();
+      expect(bluez.filterUuids, [other]);
+      expect(results, isEmpty);
+    });
   });
 
   test('connects to a peripheral it has not seen and discovers it', () async {
@@ -136,6 +245,38 @@ void main() {
     );
   });
 
+  test('subscribes again before BlueZ has renewed the subscription', () async {
+    Future<void> subscribe() => ble.setCharacteristicNotification(
+          address: _address,
+          serviceUuid: 'ffe0',
+          characteristicUuid: 'ffe1',
+          enable: true,
+        );
+
+    await connected();
+    await ble.discoverServices(_address);
+    await subscribe();
+    final dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    await dropped;
+
+    // Connected, but the services and the subscription are not back yet.
+    bluez.resolveServices = false;
+    await connected();
+    await subscribe();
+    await bluez.resolve(_address);
+
+    final value = ble.onCharacteristicValueChanged.first;
+    await ble.writeCharacteristic(
+      address: _address,
+      serviceUuid: 'ffe0',
+      characteristicUuid: 'ffe1',
+      value: Uint8List.fromList([5]),
+      withoutResponse: true,
+    );
+    expect((await value.timeout(const Duration(seconds: 5))).value, [5]);
+  });
+
   test('reports a link the peripheral drops', () async {
     await connected();
     final dropped = ble.onConnectionStateChanged.first;
@@ -169,6 +310,138 @@ void main() {
         isA<PlatformException>().having((e) => e.code, 'code', 'MTU_ERROR'),
       ),
     );
+  });
+
+  test('keeps following a peripheral after its link drops', () async {
+    await connected();
+    final dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+    await expectLater(
+      ble.discoverServices(_address),
+      throwsA(
+        isA<PlatformException>()
+            .having((e) => e.code, 'code', 'SERVICE_DISCOVERY_ERROR'),
+      ),
+    );
+
+    // BlueZ reconnects a trusted peripheral on its own.
+    final back = ble.onConnectionStateChanged.first;
+    await bluez.restoreLink(_address);
+    expect(
+      (await back.timeout(const Duration(seconds: 5))).state,
+      GattConnectionState.connected,
+    );
+    expect(await ble.discoverServices(_address), hasLength(1));
+  });
+
+  test('connects again after BlueZ removes the device', () async {
+    await connected();
+    var dropped = ble.onConnectionStateChanged.first;
+    await bluez.removeDevice(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+
+    await connected();
+    expect(await ble.discoverServices(_address), hasLength(1));
+    dropped = ble.onConnectionStateChanged.first;
+    await bluez.dropLink(_address);
+    expect((await dropped).state, GattConnectionState.disconnected);
+  });
+
+  test('lets a second connect wait for the first', () async {
+    // Seen once, so neither connect has to scan.
+    final seen = ble.onScanResult.first;
+    await ble.start();
+    await seen;
+    await ble.stop();
+    bluez.connectDelay = const Duration(milliseconds: 200);
+
+    final up = ble.onConnectionStateChanged
+        .firstWhere((e) => e.state == GattConnectionState.connected);
+    await Future.wait([
+      ble.connect(address: _address),
+      ble.connect(address: _address),
+    ]);
+
+    await up.timeout(const Duration(seconds: 5));
+    expect(await ble.discoverServices(_address), hasLength(1));
+  });
+
+  test('cancels a connect that is still running', () async {
+    final cancelled = throwsA(
+      isA<PlatformException>()
+          .having((e) => e.code, 'code', 'CONNECTION_ERROR'),
+    );
+
+    // Still looking for the peripheral.
+    bluez.discoveryDelay = const Duration(milliseconds: 300);
+    var connecting = ble.connect(address: _address);
+    while (!bluez.discovering) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await ble.disconnect(_address);
+    await expectLater(connecting, cancelled);
+    expect(bluez.isConnected(_address), isFalse);
+
+    // Waiting for BlueZ to connect.
+    bluez.connectDelay = const Duration(milliseconds: 300);
+    final pending = ble.onConnectionStateChanged
+        .firstWhere((e) => e.state == GattConnectionState.connecting);
+    connecting = ble.connect(address: _address);
+    await pending;
+    await ble.disconnect(_address);
+    await expectLater(connecting, cancelled);
+    expect(bluez.isConnected(_address), isFalse);
+  });
+
+  test('waits for services while the connect is still running', () async {
+    final seen = ble.onScanResult.first;
+    await ble.start();
+    await seen;
+    await ble.stop();
+    bluez.connectDelay = const Duration(milliseconds: 300);
+
+    final pending = ble.onConnectionStateChanged
+        .firstWhere((e) => e.state == GattConnectionState.connecting);
+    final connecting = ble.connect(address: _address);
+    await pending;
+    final services = ble.discoverServices(_address);
+    await bluez.advertise(_address);
+    await connecting;
+    expect(await services, hasLength(1));
+  });
+
+  test('leaves a peripheral it did not connect alone', () async {
+    final seen = ble.onScanResult.first;
+    await ble.start();
+    await seen;
+    await ble.stop();
+    // Connected by someone else, such as the desktop's Bluetooth settings.
+    await bluez.restoreLink(_address);
+    while (await ble.getConnectionState(_address) !=
+        GattConnectionState.connected) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+
+    await ble.disconnect(_address);
+    expect(bluez.isConnected(_address), isTrue);
+  });
+
+  test('fails service discovery without a link', () async {
+    final failed = throwsA(
+      isA<PlatformException>()
+          .having((e) => e.code, 'code', 'SERVICE_DISCOVERY_ERROR'),
+    );
+    await expectLater(ble.discoverServices(_address), failed);
+
+    bluez.resolveServices = false;
+    await connected();
+    final discovery = expectLater(
+      ble.discoverServices(_address).timeout(const Duration(seconds: 5)),
+      failed,
+    );
+    await bluez.dropLink(_address);
+    await discovery;
   });
 
   test('pairs and forgets a peripheral', () async {
