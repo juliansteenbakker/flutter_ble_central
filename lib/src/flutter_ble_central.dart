@@ -93,6 +93,11 @@ class FlutterBleCentral {
   /// start Android would ignore, the sixth within 30 seconds, throws a
   /// [PlatformException] with code `scanThrottled` whose details are the
   /// milliseconds to wait.
+  ///
+  /// On Android it asks for the missing permissions first, and when Bluetooth
+  /// is off it shows the system dialog asking to turn it on, answering
+  /// [CentralBluetoothState.turnedOff] if the user declines. Without an
+  /// activity, as in a background service, nothing is asked.
   Future<CentralBluetoothState> start({
     ScanSettings? scanSettings,
     List<String>? serviceUuids,
