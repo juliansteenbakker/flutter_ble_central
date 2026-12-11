@@ -1,5 +1,59 @@
 # Changelog
 
+## [2.0.0](https://github.com/juliansteenbakker/flutter_ble_central/compare/v1.2.0...v2.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **linux:** Linux error codes now match Android: READ_DESCRIPTOR_ERROR and WRITE_DESCRIPTOR_ERROR replace READ_ERROR and WRITE_ERROR for descriptors, an undiscovered characteristic fails with the code of the call instead of NOT_FOUND, and a call on a peripheral that is not connected fails with the code of the call instead of CONNECTION_ERROR.
+* **linux:** readRssi on Linux now throws unsupported instead of returning the RSSI of the last advertisement.
+* **apple:** scan results on iOS and macOS report service uuids in the full lowercase form (0000180d-0000-1000-8000-00805f9b34fb) instead of CBUUID.uuidString (180D), in scanRecord.serviceUuids and the scanRecord.serviceData keys.
+* **web:** web error codes now match Android: SERVICE_DISCOVERY_ERROR replaces DISCOVER_ERROR, READ_DESCRIPTOR_ERROR and WRITE_DESCRIPTOR_ERROR replace READ_ERROR and WRITE_ERROR for descriptors, and an undiscovered characteristic or descriptor fails with the code of the call instead of NOT_FOUND. connect now throws CONNECTION_ERROR after timeout seconds.
+
+### Bug Fixes
+
+* **android:** answer each method call once ([#177](https://github.com/juliansteenbakker/flutter_ble_central/issues/177)) ([c5042a9](https://github.com/juliansteenbakker/flutter_ble_central/commit/c5042a9b6872c1724358289b952eabc5ae9e0bf7))
+* **android:** close gatt clients on connect timeout and when Bluetooth turns off ([#178](https://github.com/juliansteenbakker/flutter_ble_central/issues/178)) ([3c334c0](https://github.com/juliansteenbakker/flutter_ble_central/commit/3c334c0827ff596c781d1aa625571ecafda655c3))
+* **android:** discover services again when asked on the same link ([#223](https://github.com/juliansteenbakker/flutter_ble_central/issues/223)) ([d4159f1](https://github.com/juliansteenbakker/flutter_ble_central/commit/d4159f1212d5e344e8a54177147c0c99b17374e4))
+* **android:** fail pending calls on disconnect and reject overlapping ones ([#180](https://github.com/juliansteenbakker/flutter_ble_central/issues/180)) ([5191844](https://github.com/juliansteenbakker/flutter_ble_central/commit/51918442c52d0d1779391722a3c9db74ab6bb932))
+* **android:** finish a pending enable request when Bluetooth turns on ([#218](https://github.com/juliansteenbakker/flutter_ble_central/issues/218)) ([674692f](https://github.com/juliansteenbakker/flutter_ble_central/commit/674692f7f7991a9768d8205c2c53e1f6bcc27d76))
+* **android:** keep permission and enable requests pending across rotation ([#190](https://github.com/juliansteenbakker/flutter_ble_central/issues/190)) ([c44c4b0](https://github.com/juliansteenbakker/flutter_ble_central/commit/c44c4b0f16cc6d5fd4ccb85473639f2b6911dadc))
+* **android:** let connect follow a disconnect straight away ([#213](https://github.com/juliansteenbakker/flutter_ble_central/issues/213)) ([7aa2c35](https://github.com/juliansteenbakker/flutter_ble_central/commit/7aa2c35dfd8f9fe2c167753205117b4955c2d346))
+* **android:** pass phy masks to setPreferredPhy and map the all-supported scan phy ([#187](https://github.com/juliansteenbakker/flutter_ble_central/issues/187)) ([e05f2fb](https://github.com/juliansteenbakker/flutter_ble_central/commit/e05f2fbdaab82a13eeef31200a94d4701cac53a1))
+* **android:** queue gatt operations per device and drop them on disconnect ([#175](https://github.com/juliansteenbakker/flutter_ble_central/issues/175)) ([f51cb68](https://github.com/juliansteenbakker/flutter_ble_central/commit/f51cb68781c5221f6eafd03989eb5f84bac50f4c))
+* **android:** report bad scan arguments instead of crashing after a dialog ([#189](https://github.com/juliansteenbakker/flutter_ble_central/issues/189)) ([9fb8fda](https://github.com/juliansteenbakker/flutter_ble_central/commit/9fb8fda1dec4d4d794784fe56cced5b76e271db8))
+* **android:** report Bluetooth still off when enableBluetooth cannot turn it on ([#191](https://github.com/juliansteenbakker/flutter_ble_central/issues/191)) ([6803dc3](https://github.com/juliansteenbakker/flutter_ble_central/commit/6803dc3d2036470e36e1ad8d8b2cd8d02e986999))
+* **apple:** let connect follow a disconnect straight away ([#216](https://github.com/juliansteenbakker/flutter_ble_central/issues/216)) ([f1eddc4](https://github.com/juliansteenbakker/flutter_ble_central/commit/f1eddc4caacf8f9b48dd1b3383779bc148ab2ae3))
+* **apple:** queue results for repeated operations on one characteristic ([#179](https://github.com/juliansteenbakker/flutter_ble_central/issues/179)) ([334c603](https://github.com/juliansteenbakker/flutter_ble_central/commit/334c6034a89996f145878f1c555369e78039d3f8))
+* **apple:** reject fullwidth uuids and connecting while Bluetooth is off ([#183](https://github.com/juliansteenbakker/flutter_ble_central/issues/183)) ([3c94481](https://github.com/juliansteenbakker/flutter_ble_central/commit/3c9448192c47ad9646ef3bacc5e65158ca590c26))
+* **apple:** report scan uuids in the full lowercase form ([b116a7f](https://github.com/juliansteenbakker/flutter_ble_central/commit/b116a7f66b975e930c7bbf95f27d5406ad0f8fae))
+* **apple:** respect flow control for writes without response ([#182](https://github.com/juliansteenbakker/flutter_ble_central/issues/182)) ([0eac88b](https://github.com/juliansteenbakker/flutter_ble_central/commit/0eac88b4283b352d9c5e44c7413d6fc4029ffddd))
+* **apple:** tear down connections when Bluetooth turns off ([#181](https://github.com/juliansteenbakker/flutter_ble_central/issues/181)) ([3033819](https://github.com/juliansteenbakker/flutter_ble_central/commit/30338195ba79087e7f3691073882131220d6d214))
+* **apple:** wire restore callbacks before creating the central manager ([#186](https://github.com/juliansteenbakker/flutter_ble_central/issues/186)) ([7bdd9ae](https://github.com/juliansteenbakker/flutter_ble_central/commit/7bdd9ae61740f9526c4e42bafd73f5aa28b984d8))
+* let several listeners share the scan and state streams ([#176](https://github.com/juliansteenbakker/flutter_ble_central/issues/176)) ([ef38cbc](https://github.com/juliansteenbakker/flutter_ble_central/commit/ef38cbc788e4800ba166a325b1ca4e1c58fa4742))
+* **linux:** accept a subscription BlueZ kept across a dropped link ([#199](https://github.com/juliansteenbakker/flutter_ble_central/issues/199)) ([f371ed8](https://github.com/juliansteenbakker/flutter_ble_central/commit/f371ed876a1cb90001e01705a948f3dbef08f689))
+* **linux:** reconnect cleanly after a drop and join concurrent connects ([#195](https://github.com/juliansteenbakker/flutter_ble_central/issues/195)) ([731db31](https://github.com/juliansteenbakker/flutter_ble_central/commit/731db313f79ac6c7e6b8c49b5d2925931b0bca3a))
+* **linux:** report errors with the same codes as Android ([05cadbf](https://github.com/juliansteenbakker/flutter_ble_central/commit/05cadbfb26a79d0e37efabaa70ca246457e2d26b))
+* **linux:** retry opening BlueZ and report the state to early listeners ([#198](https://github.com/juliansteenbakker/flutter_ble_central/issues/198)) ([ce5fa00](https://github.com/juliansteenbakker/flutter_ble_central/commit/ce5fa005c39e4258bead25d79131206af9f1a8bb))
+* **linux:** share discovery between the app's scan and connect ([#197](https://github.com/juliansteenbakker/flutter_ble_central/issues/197)) ([cf5201e](https://github.com/juliansteenbakker/flutter_ble_central/commit/cf5201e27517ed9799aca75a3db826cc750b15cd))
+* **linux:** throw unsupported for readRssi and report the live mtu ([e311e84](https://github.com/juliansteenbakker/flutter_ble_central/commit/e311e84051724b2480379ffe0dd81160a203e042))
+* **web:** honour the connect timeout and match the native error codes ([9ce670f](https://github.com/juliansteenbakker/flutter_ble_central/commit/9ce670ffc4c339d500c310508503f43a509b1e0a))
+* **web:** keep notifications running when services are discovered again ([#184](https://github.com/juliansteenbakker/flutter_ble_central/issues/184)) ([aa26df5](https://github.com/juliansteenbakker/flutter_ble_central/commit/aa26df50eb6361b2f0a0964ea6ebc9c086029738))
+* **web:** list devices matching any of the requested services ([#188](https://github.com/juliansteenbakker/flutter_ble_central/issues/188)) ([896950e](https://github.com/juliansteenbakker/flutter_ble_central/commit/896950e7e5f174ee2b938b8e0657944fc6195a1d))
+* **web:** reconnect to devices picked before the page loaded ([#196](https://github.com/juliansteenbakker/flutter_ble_central/issues/196)) ([e361919](https://github.com/juliansteenbakker/flutter_ble_central/commit/e361919b0b4950682e40db9f97668696566baa73))
+* **web:** report a Bluetooth adapter appearing or disappearing ([#194](https://github.com/juliansteenbakker/flutter_ble_central/issues/194)) ([72eb844](https://github.com/juliansteenbakker/flutter_ble_central/commit/72eb844d96724a9dca434e7cf231717ca85326fc))
+* **web:** run a device's GATT operations one at a time ([#192](https://github.com/juliansteenbakker/flutter_ble_central/issues/192)) ([ef11e63](https://github.com/juliansteenbakker/flutter_ble_central/commit/ef11e63052f3523047ce522215fad96305fde7e6))
+* **windows:** answer a failing connect once and leave newer connections alone ([#204](https://github.com/juliansteenbakker/flutter_ble_central/issues/204)) ([82fc552](https://github.com/juliansteenbakker/flutter_ble_central/commit/82fc5521d37180e5d4bfb89a8b47b4200c8f570b))
+* **windows:** connect again after the link drops ([#202](https://github.com/juliansteenbakker/flutter_ble_central/issues/202)) ([f6847cd](https://github.com/juliansteenbakker/flutter_ble_central/commit/f6847cd427cd5b017ea7b8f313250ce1286de3b2))
+* **windows:** drop scan results that arrive after stop ([#208](https://github.com/juliansteenbakker/flutter_ble_central/issues/208)) ([ffa8cfa](https://github.com/juliansteenbakker/flutter_ble_central/commit/ffa8cfa8f169434d018c80eb704c3822a181e4ef))
+* **windows:** keep notifications running when services are discovered again ([#203](https://github.com/juliansteenbakker/flutter_ble_central/issues/203)) ([9a1f7b7](https://github.com/juliansteenbakker/flutter_ble_central/commit/9a1f7b796588f23d6ac1da56bcc301f21729ad5c))
+* **windows:** let disconnect cancel a connect that is still starting ([#205](https://github.com/juliansteenbakker/flutter_ble_central/issues/205)) ([79730ec](https://github.com/juliansteenbakker/flutter_ble_central/commit/79730ec927a2617ef7d4a5ff1b69aa4627298093))
+* **windows:** refuse to scan with Bluetooth off and report an aborted scan ([#206](https://github.com/juliansteenbakker/flutter_ble_central/issues/206)) ([6904468](https://github.com/juliansteenbakker/flutter_ble_central/commit/690446894d62d22163d9267069bfcf823d84dbcd))
+* **windows:** reject an address that is not a whole number ([#209](https://github.com/juliansteenbakker/flutter_ble_central/issues/209)) ([4c4e76d](https://github.com/juliansteenbakker/flutter_ble_central/commit/4c4e76db934bb8915d82d4a614cc137baf07128d))
+* **windows:** scan while connect waits for a new address to resolve ([#220](https://github.com/juliansteenbakker/flutter_ble_central/issues/220)) ([842b391](https://github.com/juliansteenbakker/flutter_ble_central/commit/842b391ce0f2dca149e98e2e00eea59210470147))
+* **windows:** stop reading the plugin after the engine shuts down ([#210](https://github.com/juliansteenbakker/flutter_ble_central/issues/210)) ([c190e69](https://github.com/juliansteenbakker/flutter_ble_central/commit/c190e690e6c74bac88aaac38df12c124f8223776))
+* **windows:** wait for the radio lookup before start and enableBluetooth ([#207](https://github.com/juliansteenbakker/flutter_ble_central/issues/207)) ([da89771](https://github.com/juliansteenbakker/flutter_ble_central/commit/da89771edcb064bac130ba007f6c942a898997d5))
+
 ## [1.2.0](https://github.com/juliansteenbakker/flutter_ble_central/compare/v1.1.1...v1.2.0) (2026-12-09)
 
 
