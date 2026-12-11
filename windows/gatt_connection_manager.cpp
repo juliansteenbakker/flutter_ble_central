@@ -202,11 +202,8 @@ void GattConnectionManager::Close(const std::string& key) {
   // Revoke before releasing: an event arriving afterwards would run against a
   // connection that is already gone.
   try {
-    for (auto& [characteristic_key, token] : connection.value_tokens) {
-      auto found = connection.characteristics.find(characteristic_key);
-      if (found != connection.characteristics.end()) {
-        found->second.ValueChanged(token);
-      }
+    for (auto& [_, subscription] : connection.subscriptions) {
+      subscription.characteristic.ValueChanged(subscription.token);
     }
     if (connection.device && connection.connection_status_token) {
       connection.device.ConnectionStatusChanged(connection.connection_status_token);
@@ -536,6 +533,28 @@ winrt::fire_and_forget GattConnectionManager::DiscoverServices(
       co_return;
     }
 
+    // The peripheral keeps notifying across a rediscovery, but Windows only
+    // delivers to handlers on the objects it just handed out, so each
+    // subscription moves over to its new characteristic.
+    auto& subscriptions = current->subscriptions;
+    for (auto it = subscriptions.begin(); it != subscriptions.end();) {
+      try {
+        it->second.characteristic.ValueChanged(it->second.token);
+      } catch (...) {
+      }
+      auto found = characteristics.find(it->first);
+      if (found == characteristics.end()) {
+        it = subscriptions.erase(it);
+        continue;
+      }
+      try {
+        it->second = {found->second, Subscribe(key, it->first, found->second)};
+        ++it;
+      } catch (...) {
+        it = subscriptions.erase(it);
+      }
+    }
+
     current->services = std::move(services);
     current->characteristics = std::move(characteristics);
     result->Success(EncodableValue(serialized));
@@ -691,26 +710,20 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
       co_return;
     }
 
-    auto existing = connection->value_tokens.find(characteristic_key);
+    auto existing = connection->subscriptions.find(characteristic_key);
     if (enable) {
-      if (existing == connection->value_tokens.end()) {
-        auto service_uuid_string = FormatUuid(service_uuid);
-        auto characteristic_uuid_string = FormatUuid(characteristic_uuid);
-        // The lifetime flag is captured rather than read off `this`, so that a
-        // notification still on the thread pool after teardown returns without
-        // touching the manager at all.
-        auto token = characteristic.ValueChanged(
-            [this, lifetime, key, service_uuid_string, characteristic_uuid_string](
-                GattCharacteristic const&, GattValueChangedEventArgs const& args) {
-              if (!lifetime->load()) return;
-              PublishValue(key, service_uuid_string, characteristic_uuid_string,
-                           ToBytes(args.CharacteristicValue()));
-            });
-        connection->value_tokens[characteristic_key] = token;
+      if (existing == connection->subscriptions.end()) {
+        // A discovery that finished during the write replaced the object.
+        auto cached = connection->characteristics.find(characteristic_key);
+        if (cached != connection->characteristics.end()) {
+          characteristic = cached->second;
+        }
+        connection->subscriptions[characteristic_key] = {
+            characteristic, Subscribe(key, characteristic_key, characteristic)};
       }
-    } else if (existing != connection->value_tokens.end()) {
-      characteristic.ValueChanged(existing->second);
-      connection->value_tokens.erase(existing);
+    } else if (existing != connection->subscriptions.end()) {
+      existing->second.characteristic.ValueChanged(existing->second.token);
+      connection->subscriptions.erase(existing);
     }
 
     result->Success();
@@ -719,6 +732,25 @@ winrt::fire_and_forget GattConnectionManager::SetCharacteristicNotification(
   } catch (...) {
     result->Error("NOTIFICATION_ERROR", "Failed to change the notification");
   }
+}
+
+winrt::event_token GattConnectionManager::Subscribe(
+    const std::string& key, const std::string& characteristic_key,
+    GattCharacteristic const& characteristic) {
+  auto lifetime = alive_;
+  auto separator = characteristic_key.find('/');
+  auto service_uuid = characteristic_key.substr(0, separator);
+  auto characteristic_uuid = characteristic_key.substr(separator + 1);
+  // The lifetime flag is captured rather than read off `this`, so that a
+  // notification still on the thread pool after teardown returns without
+  // touching the manager at all.
+  return characteristic.ValueChanged(
+      [this, lifetime, key, service_uuid, characteristic_uuid](
+          GattCharacteristic const&, GattValueChangedEventArgs const& args) {
+        if (!lifetime->load()) return;
+        PublishValue(key, service_uuid, characteristic_uuid,
+                     ToBytes(args.CharacteristicValue()));
+      });
 }
 
 winrt::fire_and_forget GattConnectionManager::PublishValue(
