@@ -67,7 +67,7 @@ class BleCentralWebPlatform extends BleCentralPlatform {
       case 'requestDevice':
         result = await _requestDevice(args);
       case 'connect':
-        await device().connect();
+        await device().connect(timeout: args['timeout'] as int? ?? 15);
         result = null;
       case 'disconnect':
         device().disconnect();
@@ -249,14 +249,25 @@ class _Device {
         {'address': address, 'state': state},
       );
 
-  Future<void> connect() async {
+  /// Connects, giving up after [timeout] seconds unless it is 0.
+  Future<void> connect({required int timeout}) async {
     if (connected) {
       _state(_gattConnected);
       return;
     }
     _state(_gattConnecting);
     try {
-      await _server.connect().toDart;
+      final connecting = _server.connect().toDart;
+      await (timeout > 0
+          ? connecting.timeout(Duration(seconds: timeout))
+          : connecting);
+    } on TimeoutException {
+      disconnect();
+      _state(_gattDisconnected);
+      throw PlatformException(
+        code: 'CONNECTION_ERROR',
+        message: 'Connection timeout',
+      );
     } on Object catch (e) {
       _state(_gattDisconnected);
       throw PlatformException(code: 'CONNECTION_ERROR', message: '$e');
@@ -291,7 +302,10 @@ class _Device {
     } on Object catch (e) {
       // NotFoundError: none of the services this page may use is there.
       if (_isNotFound(e)) return [];
-      throw PlatformException(code: 'DISCOVER_ERROR', message: '$e');
+      throw PlatformException(
+        code: 'SERVICE_DISCOVERY_ERROR',
+        message: '$e',
+      );
     }
     // Collected apart, so a failure leaves the previous discovery in place.
     final found = <_Key, BluetoothRemoteGATTCharacteristic>{};
@@ -372,21 +386,24 @@ class _Device {
     }
   }
 
-  BluetoothRemoteGATTCharacteristic _characteristic(_Key key) =>
+  /// The characteristic of [key], or a [PlatformException] with [code], the
+  /// one of the operation, when it was not discovered.
+  BluetoothRemoteGATTCharacteristic _characteristic(_Key key, String code) =>
       _characteristics[(
         service: key.service,
         characteristic: key.characteristic,
         descriptor: null,
       )] ??
       (throw PlatformException(
-        code: 'NOT_FOUND',
+        code: code,
         message: '${key.characteristic} was not discovered; call '
             'discoverServices first',
       ));
 
   Future<Uint8List> readCharacteristic(_Key key) async {
     try {
-      return _bytes(await _characteristic(key).readValue().toDart);
+      final characteristic = _characteristic(key, 'READ_ERROR');
+      return _bytes(await characteristic.readValue().toDart);
     } on PlatformException {
       rethrow;
     } on Object catch (e) {
@@ -399,7 +416,7 @@ class _Device {
     Uint8List value, {
     required bool withoutResponse,
   }) async {
-    final characteristic = _characteristic(key);
+    final characteristic = _characteristic(key, 'WRITE_ERROR');
     try {
       await (withoutResponse
               ? characteristic.writeValueWithoutResponse(value.toJS)
@@ -411,7 +428,7 @@ class _Device {
   }
 
   Future<void> setNotification(_Key key, {required bool enable}) async {
-    final characteristic = _characteristic(key);
+    final characteristic = _characteristic(key, 'NOTIFICATION_ERROR');
     final plain = (
       service: key.service,
       characteristic: key.characteristic,
@@ -449,31 +466,35 @@ class _Device {
     }
   }
 
-  BluetoothRemoteGATTDescriptor _descriptor(_Key key) =>
+  BluetoothRemoteGATTDescriptor _descriptor(_Key key, String code) =>
       _descriptors[key] ??
       (throw PlatformException(
-        code: 'NOT_FOUND',
+        code: code,
         message: '${key.descriptor} was not discovered; call '
             'discoverServices first',
       ));
 
   Future<Uint8List> readDescriptor(_Key key) async {
     try {
-      return _bytes(await _descriptor(key).readValue().toDart);
+      return _bytes(
+        await _descriptor(key, 'READ_DESCRIPTOR_ERROR').readValue().toDart,
+      );
     } on PlatformException {
       rethrow;
     } on Object catch (e) {
-      throw PlatformException(code: 'READ_ERROR', message: '$e');
+      throw PlatformException(code: 'READ_DESCRIPTOR_ERROR', message: '$e');
     }
   }
 
   Future<void> writeDescriptor(_Key key, Uint8List value) async {
     try {
-      await _descriptor(key).writeValue(value.toJS).toDart;
+      await _descriptor(key, 'WRITE_DESCRIPTOR_ERROR')
+          .writeValue(value.toJS)
+          .toDart;
     } on PlatformException {
       rethrow;
     } on Object catch (e) {
-      throw PlatformException(code: 'WRITE_ERROR', message: '$e');
+      throw PlatformException(code: 'WRITE_DESCRIPTOR_ERROR', message: '$e');
     }
   }
 
